@@ -77,3 +77,121 @@ class WorkflowTests(unittest.TestCase):
 
 
 if __name__ == "__main__": unittest.main()
+
+
+class DurableWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        from agents.auto_dig_service import StateStore, default_state
+        from tests.test_auto_dig_service import make_config
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = Path(self.directory.name) / 'actor.json'
+        self.path.write_text(json.dumps(default_state()))
+        self.store = StateStore(make_config(state_file=self.path, dry_run=False), None)
+        self.plan = select(observation(), depth=0, ancestors=(), limits=Limits())
+        self.job = 'workflow:' + digest(self.plan)
+
+    def consumer(self, stage=fixture_stage, guard=lambda: None):
+        from scripts.aradr_workflow import DurableWorkflowConsumer
+        return DurableWorkflowConsumer(self.store, stage, guard)
+
+    def test_reconnect_replays_completed_without_execution_or_budget_change(self):
+        calls = []
+        def stage(r, g): calls.append(r['requestId']); return fixture_stage(r, g)
+        result = self.consumer(stage).execute(self.plan, self.job)
+        before = self.path.read_bytes()
+        self.assertEqual(self.consumer(stage).execute(self.plan, self.job), result)
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(self.path.read_bytes(), before)
+        state = self.store.load()['boundedWorkflows'][self.job]
+        self.assertEqual(state['reservedUsd'], '0.10')
+        self.assertEqual(state['approval'], 'pending')
+        self.assertEqual(state['candidate']['acceptedRelations'], [])
+
+    def test_crash_after_reservation_never_repeats_or_refunds(self):
+        from scripts.aradr_workflow import UncertainStage
+        calls = []
+        class Crash(BaseException): pass
+        def stage(r, g): calls.append(r['requestId']); raise Crash()
+        with self.assertRaises(Crash): self.consumer(stage).execute(self.plan, self.job)
+        before = self.path.read_bytes()
+        with self.assertRaises(UncertainStage): self.consumer(stage).execute(self.plan, self.job)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.store.load()['boundedWorkflows'][self.job]['reservedUsd'], '0.02')
+
+    def test_crash_after_one_completed_stage_retains_evidence(self):
+        from scripts.aradr_workflow import UncertainStage
+        calls = []
+        def stage(r, g):
+            calls.append(r['stage'])
+            if r['stage'] == 'adversarial-review': raise RuntimeError('crash')
+            return fixture_stage(r, g)
+        with self.assertRaises(RuntimeError): self.consumer(stage).execute(self.plan, self.job)
+        with self.assertRaises(UncertainStage): self.consumer(stage).execute(self.plan, self.job)
+        self.assertEqual(calls, ['research', 'adversarial-review'])
+        record = self.store.load()['boundedWorkflows'][self.job]
+        self.assertEqual(record['reservedUsd'], '0.04')
+        self.assertEqual(record['stages'][self.job+':research']['result']['evidence'], observation()['sources'])
+
+    def test_cancellation_after_call_retains_uncertain_reservation(self):
+        from scripts.aradr_workflow import UncertainStage
+        cancelled = []
+        def guard():
+            if cancelled: raise LifecycleSuspended('cancelled')
+        def stage(r, g): cancelled.append(True); return fixture_stage(r, lambda: None)
+        with self.assertRaises(LifecycleSuspended): self.consumer(stage, guard).execute(self.plan, self.job)
+        with self.assertRaises(UncertainStage): self.consumer().execute(self.plan, self.job)
+
+    def test_actor_state_save_preserves_workflow_authority(self):
+        from agents.auto_dig_service import default_state
+        result = self.consumer().execute(self.plan, self.job)
+        self.store.save(default_state())
+        self.assertEqual(self.store.load()['boundedWorkflows'][self.job]['candidate'], result)
+
+    def test_invalid_plan_or_remote_store_never_executes(self):
+        from agents.auto_dig_service import StateStore
+        from tests.test_auto_dig_service import make_config
+        from scripts.aradr_workflow import DurableWorkflowConsumer
+        with self.assertRaises(ValueError):
+            self.consumer().execute({**self.plan, 'stages': ['design']}, self.job)
+        self.assertNotIn('boundedWorkflows', self.store.load())
+        with self.assertRaises(RuntimeError):
+            DurableWorkflowConsumer(StateStore(make_config(), None), fixture_stage, lambda: None).execute(self.plan, self.job)
+
+    def test_concurrent_consumers_execute_each_stage_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import time
+        calls = []
+        def stage(r, g):
+            calls.append(r['requestId'])
+            time.sleep(0.01)
+            return fixture_stage(r, g)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(self.consumer(stage).execute, self.plan, self.job) for _ in range(2)]
+            self.assertEqual(futures[0].result(), futures[1].result())
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(self.store.load()['boundedWorkflows'][self.job]['reservedUsd'], '0.10')
+
+    def test_native_adapter_cancellation_kills_and_reaps_actual_child(self):
+        import subprocess
+        import sys
+        from pathlib import Path
+        from unittest.mock import patch
+        from scripts.aradr_workflow import NativeStage
+        original = subprocess.Popen
+        children = []
+        def harmless_child(*args, **kwargs):
+            child = original([sys.executable, '-c', 'import time; time.sleep(30)'], **kwargs)
+            children.append(child)
+            return child
+        checks = []
+        def guard():
+            checks.append(1)
+            if len(checks) >= 3: raise LifecycleSuspended('cancelled')
+        with patch('scripts.aradr_workflow.subprocess.Popen', side_effect=harmless_child):
+            with self.assertRaises(LifecycleSuspended):
+                NativeStage(Path('.'), Path('.')).__call__({'seconds': 1}, guard)
+        self.assertIsNotNone(children[0].returncode)

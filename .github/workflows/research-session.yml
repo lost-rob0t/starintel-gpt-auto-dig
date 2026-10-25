@@ -31,7 +31,7 @@ jobs:
           sudo apt-get install -y swi-prolog-nox
           python3 -m pip install "git+https://github.com/lost-rob0t/starintel-doc.git@$(python3 -c 'import json; print(json.load(open("schema/starintel-runtime.lock.json"))["python_commit"])')"
       - name: Bounded workflow rule, policy, dispatch and evidence (mock semantic I/O)
-        run: python3 -m unittest tests.test_aradr_workflow tests.test_auto_dig_quasar -v
+        run: python3 -m unittest tests.test_aradr_workflow tests.test_auto_dig_service tests.test_auto_dig_quasar -v
       - name: Load native ARADR stage without model invocation
         run: swipl -q -p library=.prolog-rlm/prolog -g "use_module(agents/aradr_stage, []),halt"
       - name: Load production modules (no actors or model calls)

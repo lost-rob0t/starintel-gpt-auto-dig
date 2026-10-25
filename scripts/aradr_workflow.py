@@ -149,6 +149,9 @@ class NativeStage:
             if process.poll() is None:
                 process.kill()
             process.wait()
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
 
 
 def execute(plan: dict, job_id: str, stage_runner, guard: Callable[[], None]) -> dict:
@@ -189,3 +192,64 @@ def validate_result(result: dict, plan: dict, cap: float) -> None:
             or not isinstance(result["evidence"], list) or not result["evidence"]
             or any(s not in plan["observation"]["sources"] for s in result["evidence"])):
         raise ValueError("stage result failed budget/provenance validation")
+
+
+class UncertainStage(RuntimeError):
+    """Reservation exists but no durable result: do not repeat semantic I/O."""
+
+
+class DurableWorkflowConsumer:
+    """One invocation under the existing local actor StateStore authority.
+
+    No scheduler, queue polling, distributed transaction or new state database.
+    Guard is the existing lifecycle/lease check, not an authorization flag.
+    """
+    def __init__(self, state_store, stage_runner, guard):
+        self.state_store, self.stage_runner, self.guard = state_store, stage_runner, guard
+
+    def execute(self, plan: dict, job_id: str) -> dict:
+        from decimal import Decimal
+        self.guard()
+        # execute validates the plan before the first runner admission.
+        with self.state_store.workflow_transaction(self.guard) as (state, commit):
+            jobs = state.setdefault("boundedWorkflows", {})
+            job = jobs.get(job_id)
+            if job is not None and job.get("planDigest") != digest(plan):
+                raise ValueError("durable job identity mismatch")
+
+            def admitted(request, guard):
+                nonlocal job
+                guard()
+                if job is None:
+                    job = {"planDigest": digest(plan), "stages": {},
+                           "approval": "pending", "reservedUsd": "0"}
+                    jobs[job_id] = job
+                key = request["requestId"]
+                fingerprint = digest(request)
+                previous = job["stages"].get(key)
+                if previous is not None:
+                    if previous["requestDigest"] != fingerprint:
+                        raise ValueError("stage replay payload mismatch")
+                    if previous["status"] == "completed":
+                        return previous["result"]
+                    raise UncertainStage("stage reserved without durable result; automatic retry denied")
+                cap = Decimal(str(request["costCap"]))
+                reserved = Decimal(job["reservedUsd"]) + cap
+                if reserved > Decimal(str(plan["limits"]["cost_usd"])):
+                    raise ValueError("durable workflow budget exhausted")
+                job["reservedUsd"] = str(reserved)
+                job["stages"][key] = {"requestDigest": fingerprint, "reservedUsd": str(cap),
+                                      "status": "reserved"}
+                commit()  # durable admission MUST precede any semantic I/O
+                guard()
+                result = self.stage_runner(request, guard)
+                guard()
+                validate_result(result, plan, request["costCap"])
+                job["stages"][key].update(status="completed", result=result)
+                commit()
+                return result
+
+            result = execute(plan, job_id, admitted, self.guard)
+            job["candidate"] = result
+            commit()
+            return result

@@ -66,13 +66,41 @@ Native semantic stages and real-model acceptance are not yet validated.
 The opt-in real-model product gate remains separate and requires existing
 authorized provider access. No credentials or billing changes are introduced.
 
-**Consumer integration remains a gate:** this change does not enable or deploy
-a queue consumer. The existing authoritative worker must supply lease fencing,
-stage-request deduplication and durable budget reservations before using
-`NativeStage` on a replayable job. If a stage call's outcome is uncertain, it
-must not be automatically called again. The pure `execute` function does not
-create an independent state store and cannot supply crash-safe cost accounting
-by itself. Actor dispatch remains the existing actor executor's responsibility;
-passing an actor plan to the semantic executor is rejected. Until those host
-bindings and native/live acceptance pass, this is a draft integration slice,
-not an autonomous or deployed research service.
+## Durable local consumer
+
+`DurableWorkflowConsumer(existing_state_store, NativeStage(repo, runtime), guard)`
+executes one admitted job inside the existing actor `StateStore` local-file
+backend. It creates no separate job database or scheduler. The store's exclusive
+file lock serializes competing consumers and actor saves; workflow records are
+preserved when the actor refreshes its own projection. Atomic replacement and
+file fsync protect process-crash checkpoints; power-loss guarantees are not
+claimed. Cancellation is checked while waiting for the lock.
+
+Before semantic I/O the consumer persists a stable stage request digest and its
+full cost share. Completed results replay without another call or reservation.
+A reservation without a durable result is uncertain: reconnect fails closed and
+never retries or refunds it automatically. Completed evidence and pending approval
+are retained in the same actor checkpoint. An authoritative operator would need
+to reconcile an uncertain stage; no automatic override API is introduced here.
+These rules avoid overspending on automatic replay, including a crash after
+provider completion but before the result checkpoint. They do not claim
+exactly-once remote provider execution.
+
+The remote issue-backed StateStore is explicitly rejected for native execution:
+it has no atomic compare-and-swap ABI. The queue remains intake/evidence transport;
+no atomic commit across queue and actor state is claimed. A crash before a queue
+receipt may be recovered by replaying the completed local candidate and publishing
+that same receipt under existing authorization. No production consumer is enabled.
+Actor plans still require the existing authorized actor executor.
+
+Additional deterministic tests cover process-crash reservation boundaries,
+reconnect/replay, concurrent consumers, retained evidence/approval, actor-state
+refresh, cancellation and remote-backend rejection. The NativeStage cancellation
+test starts and reaps an actual harmless Python child via a test-only Popen
+substitution; it is not a native SWI/model execution test.
+
+The workflow always runs one cycle, within the configured ceiling; it has no
+aggregator revision loop. Recursive admission checks depth and lineage before any
+reservation. Native SWI semantic execution and the separate real-model gate remain
+unrun here because SWI/provider access is unavailable. No Wikidata source was
+retrieved or published; that work remains with its separately authorized owner.
