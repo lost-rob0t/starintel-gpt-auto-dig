@@ -58,7 +58,8 @@ shutdown :-
 loop :-
     read_line_to_string(user_input, Line),
     ( Line == end_of_file -> true
-    ; catch(handle_line(Line), _, error_frame("invalid_request", "Request rejected", none)),
+    ; catch((handle_line(Line) -> true ; error_frame("invalid_request", "Request rejected", none)),
+            _, error_frame("invalid_request", "Request rejected", none)),
       loop ).
 
 handle_line(Line) :-
@@ -96,9 +97,10 @@ command_frame(F) :-
             error(command(Code), _), reject_receipt(F, Code))
     ).
 
-execute_command(F, _{investigation_id:S.investigation_id}) :-
+execute_command(F, Payload) :-
     memberchk(F.command, ["session.create", "session.select"]), !,
-    checkpoint(S), snapshot(Snapshot), write_frame(Snapshot).
+    checkpoint(S), Payload = _{investigation_id:S.investigation_id},
+    snapshot(Snapshot), write_frame(Snapshot).
 execute_command(F, _{accepted:true}) :- F.command == "session.turn", !,
     (get_dict(objective, F.payload, Objective), string(Objective) -> true ; reject("invalid_objective")),
     string_length(Objective, Len), (Len =< 16000 -> true ; reject("objective_too_large")),
@@ -148,6 +150,8 @@ ensure_inactive :- checkpoint(S),
 start(Objective) :-
     check_control,
     uuid_string(Run), checkpoint(S), research_budget(Budget),
+    ui_v1_initial_view(S.session_id, Empty), put_dict(at_seq, Empty, S.view.at_seq, View),
+    update(_{view:View}), snapshot(NewSnapshot), write_frame(NewSnapshot),
     update(_{phase:"running", run_id:Run, objective:Objective, candidate:"", approval_id:"", evidence:[], document:null}),
     event(agent_event(run_started, _{run_id:Run, investigation_id:S.investigation_id,
           objective:Objective, profile:"autodig-research", budget:Budget})),
@@ -172,12 +176,13 @@ work(Run, Objective, done) :-
 research_event(Run, Event) :-
     with_mutex(research_session,
         ( checkpoint(S),
-          (S.run_id == Run, S.phase == "running" -> record_evidence(Event), event(Event) ; true) )).
+          (S.run_id == Run, S.phase == "running" -> record_evidence(Event), bounded_event(Event, Bounded), event(Bounded) ; true) )).
 
 complete(Run, Outcome) :-
     checkpoint(S),
     ( S.run_id == Run, S.phase == "running"
-    -> ( final_report_content(Outcome, Report), valid_research_report(Report)
+    -> ( final_report_content(Outcome, Report), string_length(Report, ReportSize),
+         ReportSize =< 65536, valid_research_report(Report)
        -> artifact_document(Run, Report, Document),
           (Outcome = ok(R), get_dict(usage, R, Usage) -> event(agent_event(usage, Usage)) ; true),
           uuid_string(Approval),
@@ -194,8 +199,10 @@ finish(Outcome) :-
 event(Canonical) :-
     checkpoint(S), Seq is S.view.at_seq + 1,
     ui_facade_event(S.session_id, Seq, Canonical, Frame),
-    ui_v1_apply_event(Frame, S.view, ok(View)),
-    update(_{view:View}), write_frame(Frame).
+    ui_v1_apply_event(S.view, Frame, ok(View)),
+    ui_facade_snapshot(S.session_id, "bounds_check", View, Bounded),
+    ui_v1_validate_frame(Bounded, ok(_)),
+    update(_{view:View}), (negotiated -> write_frame(Frame) ; true).
 
 snapshot(Frame) :-
     checkpoint(S), format(string(Id), 'snapshot_~d', [S.view.at_seq]),
@@ -266,3 +273,17 @@ artifact_document(Run, Report, Document) :-
       call_with_time_limit(15, (json_read_dict(Out, Document), process_wait(Pid, exit(0)))),
       (close(Out), catch(process_kill(Pid, term), _, true), catch(process_wait(Pid, _), _, true))).
 cited(Report, URL) :- sub_string(Report, _, _, _, URL).
+
+% Keep each native observation useful without allowing a remote page/tool to
+% exhaust the canonical snapshot. Full report is bounded independently.
+bounded_event(agent_event(tool_output, Id, Value), agent_event(tool_output, Id, Preview)) :- !,
+    atom_json_dict(Text, _{value:Value}, [width(0)]), atom_length(Text, N),
+    (N =< 8192 -> Preview=Value
+    ; sub_atom(Text, 0, 8192, _, Prefix), atom_string(Prefix, String),
+      Preview=_{preview:String, truncated:true}).
+bounded_event(agent_event(model_delta, Id, Text), agent_event(model_delta, Id, Bounded)) :- !,
+    checkpoint(S),
+    (member(M, S.view.messages), M.id == Id -> string_length(M.text, Used) ; Used=0),
+    Available is max(0, 16384-Used), string_length(Text, N), Keep is min(N, Available),
+    sub_string(Text, 0, Keep, _, Bounded).
+bounded_event(Event, Event).

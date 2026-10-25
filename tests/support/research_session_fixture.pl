@@ -5,9 +5,11 @@
 :- use_module(library(rlm_tool)).
 :- use_module(library(http/json)).
 :- use_module(library(uuid)).
+:- dynamic fixture_directory/1.
 :- initialization(main, main).
 
-main([Directory]) :- serve(Directory, research_session_fixture:fixture_execute).
+main([Directory]) :- assertz(fixture_directory(Directory)),
+    serve(Directory, research_session_fixture:fixture_execute).
 
 fixture_execute(Objective, Sink, Run, Outcome) :-
     setup_call_cleanup(tool_registry_create(Registry),
@@ -39,6 +41,8 @@ schema(tool_schema{name:fixture_search, description:"Search synthetic test corpu
 search(Objective, Args, json{url:"https://example.invalid/synthetic-source", fact:Fact}) :-
     Args.query == "synthetic observatory",
     (memberchk(Objective, ["cancel", "crash", "timeout"]) -> sleep(20) ; true),
+    fixture_directory(Directory), directory_file_path(Directory, Objective, Marker),
+    setup_call_cleanup(open(Marker, write, S), write(S, completed), close(S)),
     Fact = "The synthetic observatory recorded exactly seven fictional signals.".
 
 model(Objective, Sink, Run, Request, ok(Response)) :-

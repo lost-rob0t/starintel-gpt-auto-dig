@@ -47,3 +47,28 @@ publication or deployment are enabled by this profile. allow_once only accepts a
 local candidate; canonical publication is a separate absent capability and fails
 closed. Deterministic fixture providers are loaded only by tests, never negotiated
 or selected by client payload.
+
+## Bounds and verification status
+
+A new run sends a fresh bounded canonical snapshot at the existing sequence
+cursor before run_started. Previous runs are not replayed into the current view.
+Tool previews are limited to 8 KiB, each streamed message to 16 KiB and the final
+report to 64 KiB. Report artifacts retain full accepted report text and a draft
+canonical `finding` generated through `scripts/starintel.py create`; citations
+must match URLs observed in tool output. This is provenance linkage, not an
+assertion that the model's reasoning or claims are independently verified.
+No document is imported into `db/` or submitted to StarIntel.
+
+Requests are durably admitted before dispatch. A crash between admission and
+completion returns the admission receipt on retry; inspect the snapshot and
+explicitly resume with a new request ID. It never implicitly repeats acquisition.
+The state file uses atomic rename; power-loss/fsync guarantees are not claimed.
+A session admits at most 1024 unique command IDs, then fails closed.
+
+As of the first draft, native validation is **blocked/unrun**: hosted run
+40214449319 failed before any steps and had no available logs. Local SWI package
+acquisition was blocked by the configured proxy. Python syntax and canonical
+artifact draft creation were checked locally; these do not replace native E2E.
+SIGKILL cleanup of external MCP descendants remains unverified. Ordinary cancel
+uses the native Future cancellation path and setup/cleanup lifecycles, but this
+also needs the hosted test gate before the backend can be considered usable.
