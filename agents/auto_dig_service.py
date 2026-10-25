@@ -733,7 +733,14 @@ class StateStore:
     def save(self, state: dict[str, Any]) -> None:
         payload = json.dumps(state, indent=2, sort_keys=True)
         if self.cfg.state_file is not None:
-            self.cfg.state_file.write_text(payload + "\n", encoding="utf-8")
+            # Preserve workflow authority when actor projections are refreshed.
+            with self.workflow_transaction() as (current, commit):
+                workflows = current.get("boundedWorkflows")
+                current.clear()
+                current.update(state)
+                if workflows is not None:
+                    current["boundedWorkflows"] = workflows
+                commit()
             return
         if self.cfg.dry_run:
             return
@@ -747,6 +754,45 @@ class StateStore:
                 return
             self._issue_number = int(issue["number"])
         self.client.edit_issue_body(self._issue_number, payload)
+
+    def workflow_transaction(self, guard=None):
+        """Exclusive local authority; remote issue state has no atomic CAS ABI."""
+        from contextlib import contextmanager
+        import fcntl
+
+        @contextmanager
+        def transaction():
+            path = self.cfg.state_file
+            if path is None or self.cfg.dry_run:
+                raise RuntimeError("workflow reservations require the local non-dry-run StateStore")
+            with open(str(path) + ".lock", "a", encoding="utf-8") as lock:
+                while True:
+                    if guard is not None:
+                        guard()
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        time.sleep(0.05)
+                state = self.load()
+                def commit():
+                    # Same store, one atomic replacement; no queue/store transaction claimed.
+                    fd, temporary = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
+                    try:
+                        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                            json.dump(state, stream, sort_keys=True, allow_nan=False)
+                            stream.write("\n")
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                        os.replace(temporary, path)
+                    finally:
+                        if os.path.exists(temporary):
+                            os.unlink(temporary)
+                try:
+                    yield state, commit
+                finally:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+        return transaction()
 
 
 def resolve_model_route(cfg: ServiceConfig, run_dir: Path, priority: str) -> dict[str, Any]:
