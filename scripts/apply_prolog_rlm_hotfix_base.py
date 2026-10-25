@@ -21,25 +21,41 @@ SINGLETON_PATCHES = (
 )
 
 COMPLETION_OLD = """call_planner(Options, Provider, Request, Outcome) :-
+    option_value(text_delta_handler, Options, none, DeltaHandler),
     option_value(planner_handler, Options, none, Handler),
-    (   Handler == none
-    ->  rlm_chain:model_complete_execute(Provider, Request, Outcome)
-    ;   require_callable(Handler, planner_handler),
-        catch(call(Handler, Request, RawOutcome),
-              Exception,
-              handler_exception(planner, Exception, RawOutcome)),
-        normalize_handler_outcome(RawOutcome, Outcome)
+    (   DeltaHandler == none
+    ->  (   Handler == none
+        ->  rlm_chain:model_complete_execute(Provider, Request, Outcome)
+        ;   require_callable(Handler, planner_handler),
+            catch(call(Handler, Request, RawOutcome),
+                  Exception,
+                  handler_exception(planner, Exception, RawOutcome)),
+            normalize_handler_outcome(RawOutcome, Outcome)
+        )
+    ;   Handler \\== none
+    ->  throw(completion_fault(conflicting_stream_option(planner_handler)))
+    ;   require_callable(DeltaHandler, text_delta_handler),
+        completion_stream_call(planner, Options, Provider, Request,
+                               DeltaHandler, Outcome)
     ).
 
 call_model(Options, Provider, Request, Outcome) :-
+    option_value(text_delta_handler, Options, none, DeltaHandler),
     option_value(model_handler, Options, none, Handler),
-    (   Handler == none
-    ->  rlm_chain:model_complete_execute(Provider, Request, Outcome)
-    ;   require_callable(Handler, model_handler),
-        catch(call(Handler, Request, RawOutcome),
-              Exception,
-              handler_exception(model, Exception, RawOutcome)),
-        normalize_handler_outcome(RawOutcome, Outcome)
+    (   DeltaHandler == none
+    ->  (   Handler == none
+        ->  rlm_chain:model_complete_execute(Provider, Request, Outcome)
+        ;   require_callable(Handler, model_handler),
+            catch(call(Handler, Request, RawOutcome),
+                  Exception,
+                  handler_exception(model, Exception, RawOutcome)),
+            normalize_handler_outcome(RawOutcome, Outcome)
+        )
+    ;   Handler \\== none
+    ->  throw(completion_fault(conflicting_stream_option(model_handler)))
+    ;   require_callable(DeltaHandler, text_delta_handler),
+        completion_stream_call(model, Options, Provider, Request,
+                               DeltaHandler, Outcome)
     ).
 """
 
@@ -49,17 +65,25 @@ COMPLETION_NEW = """call_planner(Options, Provider, Request, Outcome) :-
 call_model(Options, Provider, Request, Outcome) :-
     provider_call_with_retry(model, Options, Provider, Request, Outcome).
 
+% Transient provider failures (408/425/429/5xx) are retried with bounded
+% exponential backoff on the non-streaming path only. Streaming calls run
+% exactly once: replaying already-delivered deltas into the handler on a
+% retry would corrupt the observed transcript.
 provider_call_with_retry(Kind, Options, Provider, Request, Outcome) :-
-    provider_retry_policy(Options, MaxAttempts, BaseDelay, MaxDelay),
-    provider_call_attempt(Kind,
-                          Options,
-                          Provider,
-                          Request,
-                          1,
-                          MaxAttempts,
-                          BaseDelay,
-                          MaxDelay,
-                          Outcome).
+    option_value(text_delta_handler, Options, none, DeltaHandler),
+    (   DeltaHandler == none
+    ->  provider_retry_policy(Options, MaxAttempts, BaseDelay, MaxDelay),
+        provider_call_attempt(Kind,
+                              Options,
+                              Provider,
+                              Request,
+                              1,
+                              MaxAttempts,
+                              BaseDelay,
+                              MaxDelay,
+                              Outcome)
+    ;   provider_call_once(Kind, Options, Provider, Request, Outcome)
+    ).
 
 provider_call_attempt(Kind,
                       Options,
@@ -89,21 +113,48 @@ provider_call_attempt(Kind,
     ;   Outcome = CallOutcome
     ).
 
-provider_call_once(Kind, Options, Provider, Request, Outcome) :-
-    provider_handler(Kind, Options, Handler, HandlerField),
-    (   Handler == none
-    ->  rlm_chain:model_complete_execute(Provider, Request, Outcome)
-    ;   require_callable(Handler, HandlerField),
-        catch(call(Handler, Request, RawOutcome),
-              Exception,
-              handler_exception(Kind, Exception, RawOutcome)),
-        normalize_handler_outcome(RawOutcome, Outcome)
+provider_call_once(planner, Options, Provider, Request, Outcome) :-
+    call_planner_once(Options, Provider, Request, Outcome).
+provider_call_once(model, Options, Provider, Request, Outcome) :-
+    call_model_once(Options, Provider, Request, Outcome).
+
+call_planner_once(Options, Provider, Request, Outcome) :-
+    option_value(text_delta_handler, Options, none, DeltaHandler),
+    option_value(planner_handler, Options, none, Handler),
+    (   DeltaHandler == none
+    ->  (   Handler == none
+        ->  rlm_chain:model_complete_execute(Provider, Request, Outcome)
+        ;   require_callable(Handler, planner_handler),
+            catch(call(Handler, Request, RawOutcome),
+                  Exception,
+                  handler_exception(planner, Exception, RawOutcome)),
+            normalize_handler_outcome(RawOutcome, Outcome)
+        )
+    ;   Handler \\== none
+    ->  throw(completion_fault(conflicting_stream_option(planner_handler)))
+    ;   require_callable(DeltaHandler, text_delta_handler),
+        completion_stream_call(planner, Options, Provider, Request,
+                               DeltaHandler, Outcome)
     ).
 
-provider_handler(planner, Options, Handler, planner_handler) :-
-    option_value(planner_handler, Options, none, Handler).
-provider_handler(model, Options, Handler, model_handler) :-
-    option_value(model_handler, Options, none, Handler).
+call_model_once(Options, Provider, Request, Outcome) :-
+    option_value(text_delta_handler, Options, none, DeltaHandler),
+    option_value(model_handler, Options, none, Handler),
+    (   DeltaHandler == none
+    ->  (   Handler == none
+        ->  rlm_chain:model_complete_execute(Provider, Request, Outcome)
+        ;   require_callable(Handler, model_handler),
+            catch(call(Handler, Request, RawOutcome),
+                  Exception,
+                  handler_exception(model, Exception, RawOutcome)),
+            normalize_handler_outcome(RawOutcome, Outcome)
+        )
+    ;   Handler \\== none
+    ->  throw(completion_fault(conflicting_stream_option(model_handler)))
+    ;   require_callable(DeltaHandler, text_delta_handler),
+        completion_stream_call(model, Options, Provider, Request,
+                               DeltaHandler, Outcome)
+    ).
 
 provider_retry_policy(Options, MaxAttempts, BaseDelay, MaxDelay) :-
     option_value(provider_retry_attempts, Options, 5, MaxAttempts),

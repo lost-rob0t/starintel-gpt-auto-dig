@@ -115,6 +115,52 @@ Importing an MCP server-advertised tool does not grant it. The private registry 
 
 The workflow pins an exact Prolog-RLM commit and verifies the checkout SHA before running anything. A pin update is therefore an explicit compatibility change, not a floating dependency.
 
+### Harness MCP service
+
+`agents/auto_dig_mcp_server.pl` exposes the harness itself as a Model Context Protocol service over newline-delimited JSON-RPC 2.0 on stdio. It is built directly on the pinned Prolog-RLM `rlm_mcp` server facade, so it speaks both MCP 2025-11-25 (initialize lifecycle) and MCP 2026-07-28 (`server/discover`) and inherits protocol negotiation, capability gating, and wire encoding from the runtime rather than reimplementing them.
+
+The service is read-only and deterministic. It answers policy questions about the harness and never researches, writes, starts servers, or accepts credentials:
+
+```text
+auto_dig_capabilities     the pinned MCP servers and the exact read-only
+                          research capability allow-list
+auto_dig_model_route      the expert model + reasoning effort the router
+                          would select for a work profile
+auto_dig_select_preview   a dry-run of the supervised actor's queue
+                          selection over a client-supplied queue/state
+                          snapshot (no queue, git, or durable-state writes)
+```
+
+Run it from the repository root:
+
+```bash
+swipl -q -p "library=<repo-root>/.prolog-rlm/prolog" \
+  -s agents/auto_dig_mcp_server.pl --
+```
+
+Generic MCP clients connect over stdio and speak either protocol generation. Prolog-RLM hosts such as AgentProlog connect through the `rlm_mcp_server` lifecycle with a trusted host-side declaration, for example:
+
+```prolog
+:- multifile rlm_mcp_server:mcp_server/2.
+
+rlm_mcp_server:mcp_server(
+    auto_dig,
+    mcp_server_spec{
+        transport:stdio(path(swipl),
+                        ['-q',
+                         '-p', 'library=<repo-root>/.prolog-rlm/prolog',
+                         '-s', '<repo-root>/agents/auto_dig_mcp_server.pl',
+                         '--']),
+        install:none,
+        version:"1.0",
+        capabilities:[tools]
+    }).
+```
+
+The declaration stays host-owned policy: loading the Auto-Dig modules never installs or starts the service, and the research actor's own allow-list above is unchanged — the harness MCP service is an operator/agent surface, not a capability granted to the research model.
+
+`test_auto_dig_mcp_server.pl` locks the tool surface, both protocol generations, the fail-closed command-before-initialize rejection, and the error shapes; the check workflow additionally drives the real stdio process end to end.
+
 ### Running investigation target #2297
 
 Issue `#2297` is an `investigation-target` and can be selected normally by the scheduled actor. To force that target for a manual run, dispatch the `Auto-Dig Prolog actor` workflow with:
