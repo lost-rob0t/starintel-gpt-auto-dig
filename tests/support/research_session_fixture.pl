@@ -24,14 +24,14 @@ execute(Objective, Sink, Run, Registry, Observed, Outcome) :-
     -> put_dict(limits, BaseSchema, _{time_limit:60.0,max_output_bytes:4096}, Schema), Time=60.0
     ; Schema=BaseSchema, Time=5.0),
     tool_register(Registry, Schema, research_session_fixture:search(Objective, Sink), ok(_)),
-    Caps = [tool(fixture_search)],
+    Caps = [tool(fixture_search), context(peek)],
     tool_register(Observed, Schema,
       auto_dig_research_profile:observed_tool(Registry, Caps, fixture_search, Sink), ok(_)),
     (Objective == "budget" -> Calls = 1 ; Calls = 3),
     Options = [provider(provider(openai_compatible, [])), provider_name(openai_compatible),
       model_handler(research_session_fixture:model(Objective, Sink, Run)),
       tool_registry(Observed), capabilities(Caps), prompt_compile_mode(all_tools),
-      budget(_{max_model_calls:Calls, max_tool_calls:2, max_iterations:4, time_limit:Time})],
+      budget(_{max_model_calls:Calls, max_tool_calls:2, max_context_ops:1, max_iterations:4, time_limit:Time})],
     rlm_direct_execute(Objective, text("Synthetic fixture corpus only"), Options, Outcome).
 
 schema(tool_schema{name:fixture_search, description:"Search synthetic test corpus",
@@ -50,14 +50,20 @@ search(Objective, Sink, Args, json{url:"https://example.invalid/synthetic-source
     Fact = "The synthetic observatory recorded exactly seven fictional signals.".
 
 model(Objective, Sink, Run, Request, ok(Response)) :-
-    ( member(M, Request.messages), M.role == tool
-    -> (sub_string(M.content, _, _, _, "seven fictional signals")
+    ( member(Peek, Request.messages), Peek.role == tool, Peek.tool_call_id == "peek1"
+    -> M=Peek, (sub_string(M.content, _, _, _, "seven fictional signals")
        -> report(Report0), (Objective == "false-complete" -> Report = "done" ; Report = Report0)
        ; Report = "Research failed"),
        Calls = [],
        call(Sink, agent_event(message_started, Run, "assistant")),
        call(Sink, agent_event(model_delta, Run, Report)),
        call(Sink, agent_event(message_completed, Run))
+    ; member(Search, Request.messages), Search.role == tool, Search.tool_call_id == "search1"
+    -> atom_json_dict(Search.content, Result, []),
+       atom_json_dict(Arguments, json{context:Result.value.id,
+           selector:json{type:"head",count:2048}}, [as(string)]),
+       Report="", Calls=[_{id:"peek1",type:"function",
+           function:_{name:"context_peek",arguments:Arguments}}]
     ; Report = "", Calls = [_{id:"search1", type:"function",
          function:_{name:"fixture_search", arguments:"{\"query\":\"synthetic observatory\"}"}}] ),
     Response = model_response{provider:fake, requested_model:fake, selected_model:fake,
