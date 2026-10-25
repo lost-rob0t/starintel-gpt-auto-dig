@@ -113,6 +113,38 @@ class ResearchSessionE2E(unittest.TestCase):
             c.command("session.turn", {"objective":objective})
             done=c.event("run_finished")
             self.assertEqual(done["payload"]["outcome"]["status"], "failed")
+    def test_pending_approval_survives_restart_and_is_not_reusable(self):
+        c=self.client(); c.command("session.turn", {"objective":"synthetic"}, "turn")
+        approval=c.event("approval_required")["payload"]["approval_id"]
+        c.close()
+        again=self.client()
+        self.assertEqual(again.snapshot["state"]["approvals"][-1]["approval_id"], approval)
+        again.command("approval.decide", {"approval_id":approval,"decision":"deny"}, "decide")
+        again.close()
+        final=self.client()
+        self.assertEqual(final.snapshot["state"]["run"]["outcome"]["status"], "rejected")
+        self.assertEqual(final.command("approval.decide", {"approval_id":approval,"decision":"deny"}, "decide")["kind"], "result")
+        self.assertEqual(final.command("approval.decide", {"approval_id":approval,"decision":"allow_once"})["code"], "invalid_approval")
+        old_run=final.snapshot["state"]["run"]["run_id"]
+        final.command("session.resume")
+        next_approval=final.event("approval_required")["payload"]["approval_id"]
+        new_run=[x for x in final.history if x.get("event_type")=="run_started"][-1]["payload"]["run_id"]
+        self.assertNotEqual(old_run, new_run)
+        self.assertNotEqual(approval, next_approval)
+        self.assertEqual(final.command("approval.decide", {"approval_id":approval,"decision":"allow_once"})["code"], "invalid_approval")
+    def test_closed_command_payloads_and_authority(self):
+        c=self.client()
+        for command,payload in [("session.select", {"investigation_id":"another"}),
+                                ("session.turn", {"objective":"synthetic", "publish":True}),
+                                ("session.resume", {"capabilities":["shell"]})]:
+            self.assertEqual(c.command(command, payload)["code"], "invalid_arguments")
+        c.command("session.turn", {"objective":"synthetic"})
+        approval=c.event("approval_required")["payload"]["approval_id"]
+        self.assertEqual(c.command("session.resume")["code"], "session_busy")
+        self.assertEqual(c.command("approval.decide", {"approval_id":approval,"decision":"allow_session"})["code"], "invalid_approval")
+        c.command("session.cancel")
+        self.assertEqual([x for x in c.history if x.get("event_type")=="run_finished"][-1]["payload"]["outcome"]["status"], "cancelled")
+
     def test_question(self):
         c=self.client(); c.command("session.turn", {"objective":""})
         q=[x for x in c.history if x.get("event_type")=="question_required"][-1]["payload"]["question_id"]

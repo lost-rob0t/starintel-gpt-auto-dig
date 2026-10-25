@@ -1,4 +1,4 @@
-:- module(auto_dig_research_profile, [research_execute/4, research_budget/1]).
+:- module(auto_dig_research_profile, [research_execute/4, research_budget/1, profile_definition/1]).
 
 /** Native read-only research composition. No process, shell, edit or publish tool. */
 :- use_module(library(rlm_direct)).
@@ -11,6 +11,17 @@
 
 :- meta_predicate research_execute(+, 1, +, -).
 :- meta_predicate observed_tool(+, +, +, 1, +, -).
+
+% Trusted host metadata, never executable values accepted from wire/model data.
+profile_definition(profile{
+    abi:prolog_rlm_profile_v1,
+    id:"starintel.research",
+    title:"StarIntel bounded research",
+    runtime_revision:"086cf8bfa66dd58e5c8aa20ad5716b6bc67712a7",
+    execute:auto_dig_research_profile:research_execute,
+    budget:auto_dig_research_profile:research_budget,
+    publication:false
+}).
 
 research_budget(Budget) :-
     auto_dig_runtime_options('z-ai/glm-5.3-flash', max, Options),

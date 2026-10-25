@@ -75,7 +75,12 @@ dispatch(F) :- F.kind == "negotiate", !,
     ( get_dict(required_capabilities, P, Required) -> true ; Required = [] ),
     ( forall(member(C, Required), memberchk(C, Supported))
     -> (negotiated -> true ; assertz(negotiated)),
-       result(F.request_id, _{capabilities:Supported, profile:"autodig-research"}),
+       (get_dict(optional_capabilities, P, Optional) -> true ; Optional=[]),
+       intersection(Optional, Supported, AcceptedOptional),
+       result(F.request_id, _{protocol:"prolog_agent_ui_v1", capabilities:Supported,
+                             required_capabilities:Required,
+                             accepted_optional_capabilities:AcceptedOptional,
+                             profile:"starintel.research"}),
        snapshot(Snapshot), write_frame(Snapshot)
     ; error_frame("unsupported_capability", "Required capability unavailable", F.request_id)
     ).
@@ -93,7 +98,8 @@ command_frame(F) :-
        -> write_frame(Receipt.result)
        ; error_frame("request_conflict", "Request ID reused with different payload", F.request_id) )
     ; admit_request(F),
-      catch((execute_command(F, Payload) -> commit_receipt(F, Payload) ; reject("invalid_arguments")),
+      catch((validate_command_payload(F),
+             (execute_command(F, Payload) -> commit_receipt(F, Payload) ; reject("invalid_arguments"))),
             Error, command_error(F, Error))
     ).
 
@@ -107,8 +113,8 @@ execute_command(F, _{accepted:true}) :- F.command == "session.turn", !,
     ensure_inactive,
     ( normalize_space(string(""), Objective)
     -> uuid_string(Id),
-       event(agent_event(question_required, Id, "What should this investigation establish?", [])),
-       update(_{phase:"awaiting_question"})
+       transition([agent_event(question_required, Id, "What should this investigation establish?", [])],
+                  _{phase:"awaiting_question"})
     ; start(Objective)
     ).
 execute_command(F, _{accepted:true}) :- F.command == "session.resume", !,
@@ -120,25 +126,31 @@ execute_command(F, _{accepted:true}) :- F.command == "session.cancel", !,
     -> finish(_{status:"cancelled"}),
        (retract(active(_, Future)) -> rlm_future_cancel(Future, _) ; true)
     ; S.phase == "awaiting_approval"
-    -> event(agent_event(approval_resolved, S.approval_id, "deny")), finish(_{status:"cancelled"})
+    -> transition([agent_event(approval_resolved, S.approval_id, "deny"),
+                   agent_event(run_finished, _{status:"cancelled"})], _{phase:"cancelled"})
     ; S.phase == "awaiting_question" -> finish(_{status:"cancelled"})
     ; true ).
 execute_command(F, _{accepted:true, published:false}) :- F.command == "approval.decide", !,
     checkpoint(S), P = F.payload,
     ( S.phase == "awaiting_approval", P.approval_id == S.approval_id,
       memberchk(P.decision, ["allow_once", "deny"])
-    -> event(agent_event(approval_resolved, S.approval_id, P.decision)),
-       ( P.decision == "allow_once"
-       -> event(agent_event(trace, _{kind:"report", run_id:S.run_id,
-                                     content:S.candidate, document:S.document, published:false})),
-          finish(_{status:"complete", artifact:"report", published:false})
-       ; finish(_{status:"rejected", published:false}) )
+    -> ( P.decision == "allow_once"
+       -> Outcome = _{status:"complete", artifact:"report", published:false},
+          Events = [agent_event(approval_resolved, S.approval_id, P.decision),
+                    agent_event(trace, _{kind:"report", run_id:S.run_id,
+                                        content:S.candidate, document:S.document, published:false}),
+                    agent_event(run_finished, Outcome)]
+       ; Outcome = _{status:"rejected", published:false},
+         Events = [agent_event(approval_resolved, S.approval_id, P.decision),
+                   agent_event(run_finished, Outcome)] ),
+       transition(Events, _{phase:Outcome.status})
     ; reject("invalid_approval") ).
 execute_command(F, _{accepted:true}) :- F.command == "question.answer", !,
     checkpoint(S), P = F.payload,
     ( S.phase == "awaiting_question", member(Q, S.view.questions),
       Q.id == P.question_id, Q.status == "pending", string(P.answer),
-      string_length(P.answer, Len), Len > 0, Len =< 16000
+      string_length(P.answer, Len), Len > 0, Len =< 16000,
+      normalize_space(string(Answer), P.answer), Answer \== ""
     -> event(agent_event(question_answered, Q.id, P.answer)), start(P.answer)
     ; reject("invalid_answer") ).
 execute_command(_, _) :- reject("unsupported_command").
@@ -152,11 +164,14 @@ start(Objective) :-
     check_control,
     uuid_string(Run), checkpoint(S), research_budget(Budget),
     ui_v1_initial_view(S.session_id, Empty), put_dict(at_seq, Empty, S.view.at_seq, View),
-    update(_{view:View}), snapshot(NewSnapshot), write_frame(NewSnapshot),
-    update(_{phase:"running", run_id:Run, objective:Objective, candidate:"", approval_id:"", evidence:[], document:null}),
-    event(agent_event(run_started, _{run_id:Run, investigation_id:S.investigation_id,
-          objective:Objective, profile:"autodig-research", budget:Budget})),
-    rlm_async_submit(auto_dig_research_session:work(Run, Objective), Future),
+    transition_frames([agent_event(run_started, _{run_id:Run, investigation_id:S.investigation_id,
+          objective:Objective, profile:"autodig-research", budget:Budget})],
+          _{view:View, phase:"running", run_id:Run, objective:Objective, candidate:"",
+            approval_id:"", evidence:[], document:null}, StartFrames),
+    uuid_string(SnapshotId), ui_facade_snapshot(S.session_id, SnapshotId, View, NewSnapshot),
+    write_frame(NewSnapshot), maplist(write_frame, StartFrames),
+    catch(rlm_async_submit(auto_dig_research_session:work(Run, Objective), Future),
+          _, (fail_run(Run), reject("runtime_unavailable"))),
     retractall(active(_, _)), assertz(active(Run, Future)).
 
 check_control :-
@@ -189,23 +204,36 @@ complete(Run, Outcome, Prepared) :-
        ->
           (Outcome = ok(R), get_dict(usage, R, Usage) -> event(agent_event(usage, Usage)) ; true),
           uuid_string(Approval),
-          update(_{candidate:Report, document:Document, approval_id:Approval, phase:"awaiting_approval"}),
-          event(agent_event(verification, "report_contract", _{status:"pass"})),
-          event(agent_event(approval_required, Approval, Run,
-                 _{kind:"local_report", content:Report, published:false}, ["allow_once","deny"]))
+          transition([agent_event(verification, "report_contract", _{status:"pass"}),
+                      agent_event(approval_required, Approval, Run,
+                          _{kind:"local_report", content:Report, published:false}, ["allow_once","deny"])],
+                     _{candidate:Report, document:Document, approval_id:Approval, phase:"awaiting_approval"})
        ; finish(_{status:"failed", reason:"research_or_report_validation_failed"}) )
     ; true ).
 
 finish(Outcome) :-
-    update(_{phase:Outcome.status}), event(agent_event(run_finished, Outcome)).
+    transition([agent_event(run_finished, Outcome)], _{phase:Outcome.status}).
 
-event(Canonical) :-
-    checkpoint(S), Seq is S.view.at_seq + 1,
-    ui_facade_event(S.session_id, Seq, Canonical, Frame),
-    ui_v1_apply_event(S.view, Frame, ok(View)),
+event(Canonical) :- transition([Canonical], _{}).
+
+% Persist phase + canonical projection together. A crash never leaves a
+% resolved approval executable or a terminal phase with a running snapshot.
+transition(Events, Patch) :-
+    transition_frames(Events, Patch, Frames),
+    (negotiated -> maplist(write_frame, Frames) ; true).
+transition_frames(Events, Patch, Frames) :-
+    checkpoint(S), put_dict(Patch, S, Base),
+    reduce_events(Events, S.session_id, Base.view, View, Frames),
     ui_facade_snapshot(S.session_id, "bounds_check", View, Bounded),
     ui_v1_validate_frame(Bounded, ok(_)),
-    update(_{view:View}), (negotiated -> write_frame(Frame) ; true).
+    put_dict(view, Base, View, New), replace_checkpoint(New).
+
+reduce_events([], _, View, View, []).
+reduce_events([Canonical|Rest], Session, View0, View, [Frame|Frames]) :-
+    Seq is View0.at_seq + 1,
+    ui_facade_event(Session, Seq, Canonical, Frame),
+    ui_v1_apply_event(View0, Frame, ok(View1)),
+    reduce_events(Rest, Session, View1, View, Frames).
 
 snapshot(Frame) :-
     checkpoint(S), format(string(Id), 'snapshot_~d', [S.view.at_seq]),
@@ -228,10 +256,13 @@ write_frame(Frame) :-
 
 update(Patch) :-
     checkpoint(Old), put_dict(Patch, Old, New),
-    retractall(checkpoint(_)), assertz(checkpoint(New)), persist.
+    replace_checkpoint(New).
+replace_checkpoint(New) :-
+    persist_state(New), retractall(checkpoint(_)), assertz(checkpoint(New)).
 state_path(Path) :- state_directory(D), directory_file_path(D, 'session.json', Path).
-persist :-
-    checkpoint(S), state_path(Path), atom_concat(Path, '.tmp', Temp),
+persist :- checkpoint(S), persist_state(S).
+persist_state(S) :-
+    state_path(Path), atom_concat(Path, '.tmp', Temp),
     setup_call_cleanup(open(Temp, write, Stream), json_write_dict(Stream, S, [width(0)]), close(Stream)),
     rename_file(Temp, Path).
 uuid_string(Id) :- uuid(U), atom_string(U, Id).
@@ -297,3 +328,20 @@ command_error(F, _) :- reject_receipt(F, "invalid_arguments").
 fail_run(Run) :- checkpoint(S),
     (S.run_id == Run, S.phase == "running"
     -> finish(_{status:"failed", reason:"artifact_validation_failed"}) ; true).
+
+% Closed operator command schemas: do not silently reinterpret a requested
+% selection, publish flag, executable or expanded authority as an empty command.
+validate_command_payload(F) :-
+    (command_keys(F.command, Expected)
+    -> dict_pairs(F.payload, _, Pairs), pairs_keys_local(Pairs, Keys),
+       sort(Expected, Sorted), (Keys == Sorted -> true ; reject("invalid_arguments"))
+    ; true).
+command_keys("session.create", []).
+command_keys("session.select", []).
+command_keys("session.turn", [objective]).
+command_keys("session.resume", []).
+command_keys("session.cancel", []).
+command_keys("approval.decide", [approval_id,decision]).
+command_keys("question.answer", [question_id,answer]).
+pairs_keys_local([], []).
+pairs_keys_local([Key-_|Rest], [Key|Keys]) :- pairs_keys_local(Rest, Keys).

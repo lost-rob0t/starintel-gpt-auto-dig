@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'agents/**'
+      - 'examples/prolog-profiles/**'
       - 'tests/test_research_session_e2e.py'
       - 'tests/support/research_session_fixture.pl'
       - '.github/workflows/research-session.yml'
@@ -27,6 +28,8 @@ jobs:
           python3 -m pip install "git+https://github.com/lost-rob0t/starintel-doc.git@$(python3 -c 'import json; print(json.load(open("schema/starintel-runtime.lock.json"))["python_commit"])')"
       - name: Load production modules (no actors or model calls)
         run: swipl -q -p library=.prolog-rlm/prolog -g "use_module(agents/auto_dig_research_session),halt"
+      - name: Trusted generic and downstream profile contracts (no provider calls)
+        run: swipl -q -p library=.prolog-rlm/prolog -s agents/test_auto_dig_research_profiles.pl -g 'run_tests,halt'
       - name: Real native runtime with controlled test provider
         run: python3 -m unittest tests.test_research_session_e2e -v
       - run: git diff --check
