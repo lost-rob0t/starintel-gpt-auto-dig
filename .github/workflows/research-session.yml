@@ -1,0 +1,39 @@
+name: Native research session
+on:
+  pull_request:
+    paths:
+      - 'agents/**'
+      - 'examples/prolog-profiles/**'
+      - 'tests/test_research_session_e2e.py'
+      - 'tests/support/research_session_fixture.pl'
+      - 'tests/support/research_session_real_model.pl'
+      - 'tests/run_research_real_model.py'
+      - '.github/workflows/research-session.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: lost-rob0t/prolog-rlm
+          ref: de9f4b3126f1dbd776ec2272b5cc63bc85260a14
+          path: .prolog-rlm
+      - run: |
+          test "$(git -C .prolog-rlm rev-parse HEAD)" = de9f4b3126f1dbd776ec2272b5cc63bc85260a14
+          sudo apt-get update -qq
+          sudo apt-get install -y swi-prolog-nox
+          python3 -m pip install "git+https://github.com/lost-rob0t/starintel-doc.git@$(python3 -c 'import json; print(json.load(open("schema/starintel-runtime.lock.json"))["python_commit"])')"
+      - name: Load production modules (no actors or model calls)
+        run: swipl -q -p library=.prolog-rlm/prolog -g "use_module(agents/auto_dig_research_session),halt"
+      - name: Load opt-in real-model lane without invoking it
+        run: swipl -q -p library=.prolog-rlm/prolog -g "use_module(tests/support/research_session_real_model, []),halt"
+      - name: Trusted generic and downstream profile contracts (no provider calls)
+        run: swipl -q -p library=.prolog-rlm/prolog -s agents/test_auto_dig_research_profiles.pl -g 'run_tests,halt'
+      - name: Real native runtime with controlled test provider
+        run: python3 -m unittest tests.test_research_session_e2e -v
+      - run: git diff --check

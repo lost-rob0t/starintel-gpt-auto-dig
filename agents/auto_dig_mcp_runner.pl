@@ -7,7 +7,9 @@
 
 /** <module> Explicit MCP lifecycle for Auto-Dig research
 
-The trusted host owns every lifecycle transition. Server declarations remain
+The trusted host owns every lifecycle transition. Lifecycle calls use the public
+execute ABI because research runs inside a canonical async worker; synchronous
+Future facades here would deadlock a saturated worker pool. Server declarations remain
 inert until this module is called. Opening a session creates one private tool
 registry, grants a dedicated authority context `allow_session` only for the
 bounded server lifecycle, starts/connects/imports each requested server, and
@@ -84,7 +86,7 @@ open_servers([Server|Servers], AuthorityContext, Registry,
 
 open_server(Server, AuthorityContext, Registry, State) :-
     lifecycle_phase(mcp_run(Server),
-                    rlm_run_mcp_server(
+                    rlm_run_mcp_server_execute(
                         Server,
                         [authority_context(AuthorityContext)],
                         RunOutcome)),
@@ -99,7 +101,7 @@ connect_and_import(Server, Registry, Handle, State) :-
     client_info(ClientInfo),
     client_capabilities(ClientCapabilities),
     lifecycle_phase(mcp_connect(Server),
-                    rlm_connect_mcp_server(Handle,
+                    rlm_connect_mcp_server_execute(Handle,
                                            ClientInfo,
                                            ClientCapabilities,
                                            [],
@@ -124,7 +126,7 @@ import_server_tools(Server, Registry, Handle, Client, State) :-
                         kind:missing_import_policy}, _))
     ),
     lifecycle_phase(mcp_import(Server),
-                    mcp_import_tools(Registry,
+                    mcp_import_tools_execute(Registry,
                                      Server,
                                      Client,
                                      ImportOptions,
@@ -170,10 +172,10 @@ safe_server_close(State) :-
     ).
 
 safe_stop_handle(Handle) :-
-    catch(rlm_stop_mcp_server(Handle, _), _, true).
+    catch(rlm_stop_mcp_server_execute(Handle, _), _, true).
 
 safe_client_close(Client) :-
-    catch(mcp_client_close(Client, _), _, true).
+    catch(mcp_client_close_execute(Client, _), _, true).
 
 safe_registry_destroy(Registry) :-
     catch(tool_registry_destroy(Registry), _, true).

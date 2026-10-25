@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 env:
-  PROLOG_RLM_REF: 086cf8bfa66dd58e5c8aa20ad5716b6bc67712a7
+  PROLOG_RLM_REF: de9f4b3126f1dbd776ec2272b5cc63bc85260a14
 
 jobs:
   check:
