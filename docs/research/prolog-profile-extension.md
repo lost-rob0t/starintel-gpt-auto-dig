@@ -66,3 +66,64 @@ executor/provider while using the real native direct loop and typed tool registr
 `tests/test_research_session_e2e.py` drives the actual downstream NDJSON process.
 Tests must never negotiate a fixture executor from client payload or issue real
 research/provider requests.
+
+## Project-local configuration and plugin trust (host adoption requirements)
+
+Proposed precedence is host defaults → admitted installed-plugin definitions →
+explicitly trusted project-local Prolog configuration → explicit launch overrides.
+Every layer is still intersected with host capability allow-lists and budget
+ceilings; later configuration cannot enlarge those limits. Environment variables
+supply only documented provider endpoints/secret references, never implicit tool
+or publication authority. This precedence must be implemented/tested by the
+AgentProlog-owned generic loader; this harness does not pretend to load project
+configuration today.
+
+Prolog source is executable trusted code, not passive JSON. Never automatically
+consult a project `.pl` file merely because a repository contains it. The generic
+host must require explicit operator trust for that canonical project root and
+plugin/module revision before loading directives or invoking callbacks. Trust
+must not be inferred from model output, project prose, a reconnect cursor, or a
+previous approval of a report. Resolve paths against the trusted root and refuse
+escapes/unknown plugin IDs. Installed plugins must be pinned/reviewable, and a
+changed executable revision requires renewed trust under the host's policy.
+
+Each profile gets an isolated runtime tool registry and run-scoped resource
+lifetimes. Reconnect restores canonical state and request receipts, not ambient
+`allow_session` grants. The StarIntel host creates fresh MCP lifecycle authority
+only inside the explicit trusted research execution; it never exposes lifecycle
+process commands as model tools. Use separate state directories/processes for
+separate investigations. Do not share mutable registries between profiles.
+
+## Real-model acceptance is separate from mock CI
+
+Broad CI uses deterministic model handlers. Final product acceptance additionally
+requires `tests/run_research_real_model.py`: a real configured provider drives the
+native direct loop with a synthetic objective and one in-memory fixture search.
+It has no corpus, Brave, Fetch, shell, file-reading, publication or ingest tool.
+The test approves/rejects local synthetic artifacts only. It is opt-in and never
+runs from normal PR CI. At most two turns, each bounded to 4 model calls, 4 tool
+calls, 8192 tokens, $0.10 runtime budget and 60 seconds. Actual provider billing
+may be delayed or unavailable; this is a runtime budget, not a prepaid billing
+reservation. Existing authorized provider access and an accepted spending bound
+are required. Missing access is a blocker, not a passing or skipped live test.
+
+This environment currently has none of `OPENROUTER_API_KEY`,
+`AUTO_DIG_LLM_API_KEY`, `AUTO_DIG_LLM_ENDPOINT`, or `OPENAI_API_KEY` configured.
+No real-model call or spend has occurred. Do not add credentials or broaden CI
+secret access to bypass that blocker.
+
+Prolog plugin code is **trusted code, not sandboxed code**. Separate registries
+prevent accidental tool leakage; they are not an OS sandbox and cannot constrain
+malicious plugin top-level directives. The proposed execute/4 callback currently
+receives no host-supplied narrowed policy argument. A generic host must either
+admit only fixed reviewed profiles with verified ceilings or extend this ABI with
+an immutable host policy before claiming arbitrary plugin capability isolation.
+
+Upstream coordination: the current research MCP lifecycle uses synchronous
+`rlm_run_mcp_server/3` and `rlm_connect_mcp_server/5` inside an async profile worker.
+The pinned runtime has internal execute implementations but does not export them
+from `rlm_mcp_server`. A future concurrent generic host needs the supported
+execute boundary to avoid nested Future waits exhausting the bounded pool. The
+single-investigation process is not proof of safe multi-session scheduling.
+No upstream files are changed by this PR; the parent-designated runtime owner
+must settle that public API and downstream adoption.

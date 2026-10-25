@@ -72,3 +72,12 @@ artifact draft creation were checked locally; these do not replace native E2E.
 SIGKILL cleanup of external MCP descendants remains unverified. Ordinary cancel
 uses the native Future cancellation path and setup/cleanup lifecycles, but this
 also needs the hosted test gate before the backend can be considered usable.
+
+Cancellation returns an accepted command receipt first, then a canonical
+`verification` event named `cancellation` with `status:"requested"`. A running
+session remains internally `cancelling`, rejecting new turns/resume until the
+worker acknowledges cleanup. Only then does `run_finished` carry
+`status:"cancelled", cleanup_confirmed:true`. Ordinary EOF also waits for bounded
+cleanup acknowledgement; an unconfirmed cleanup fails process shutdown. SIGKILL
+cannot execute that cleanup path and remains a separate unverified external-MCP
+recovery case.

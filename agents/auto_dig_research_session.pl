@@ -17,7 +17,7 @@
 :- use_module('./auto_dig_research_profile').
 :- use_module('./auto_dig_rlm_runner', [final_report_content/2, valid_research_report/1]).
 
-:- dynamic checkpoint/1, state_directory/1, executor/1, active/2, negotiated/0.
+:- dynamic checkpoint/1, state_directory/1, executor/1, active/2, negotiated/0, worker_state/2, cleanup_queue/1.
 :- initialization(main, main).
 
 main([Directory]) :- !,
@@ -35,13 +35,15 @@ serve(Directory, Executor) :-
 initialize(Directory, Executor) :-
     retractall(checkpoint(_)), retractall(state_directory(_)),
     retractall(executor(_)), retractall(active(_, _)), retractall(negotiated),
+    retractall(worker_state(_, _)), retractall(cleanup_queue(_)),
+    message_queue_create(CleanupQueue), assertz(cleanup_queue(CleanupQueue)),
     assertz(state_directory(Directory)), assertz(executor(Executor)),
     state_path(Path),
     ( exists_file(Path)
     -> setup_call_cleanup(open(Path, read, S), json_read_dict(S, State), close(S)),
        State.version = 1, assertz(checkpoint(State)),
        snapshot(_),
-       ( State.phase == "running"
+       ( memberchk(State.phase, ["running","cancelling"])
        -> finish(_{status:"interrupted", reason:"host_restart"})
        ; true )
     ; uuid_string(Session), uuid_string(Investigation),
@@ -53,7 +55,22 @@ initialize(Directory, Executor) :-
     ).
 
 shutdown :-
-    ( active(_, Future) -> catch(rlm_future_cancel(Future, _), _, true) ; true ).
+    with_mutex(research_session,
+      (retractall(negotiated), checkpoint(S),
+       (S.phase == "running" -> request_stop(S.run_id, "interrupted") ; true),
+       findall(Run-Future, active(Run, Future), Active),
+       forall(member(_-Future, Active), catch(rlm_future_cancel(Future, _), _, true)))),
+    forall(member(Run-_, Active), await_cleanup(Run)),
+    forall(member(_-Future, Active), catch(rlm_future_destroy(Future), _, true)),
+    (retract(cleanup_queue(Queue)) -> message_queue_destroy(Queue) ; true).
+
+await_cleanup(Run) :-
+    with_mutex(research_session, (worker_state(Run, State) -> true ; State=not_started)),
+    (State == running
+    -> cleanup_queue(Queue),
+       (thread_get_message(Queue, cleaned(Run), [timeout(10)]) -> true
+       ; throw(error(cleanup_unconfirmed, _)))
+    ; true).
 
 loop :-
     read_line_to_string(user_input, Line),
@@ -123,8 +140,7 @@ execute_command(F, _{accepted:true}) :- F.command == "session.resume", !,
 execute_command(F, _{accepted:true}) :- F.command == "session.cancel", !,
     checkpoint(S),
     ( S.phase == "running"
-    -> finish(_{status:"cancelled"}),
-       (retract(active(_, Future)) -> rlm_future_cancel(Future, _) ; true)
+    -> request_stop(S.run_id, "cancelled")
     ; S.phase == "awaiting_approval"
     -> transition([agent_event(approval_resolved, S.approval_id, "deny"),
                    agent_event(run_finished, _{status:"cancelled"})], _{phase:"cancelled"})
@@ -151,28 +167,35 @@ execute_command(F, _{accepted:true}) :- F.command == "question.answer", !,
       Q.id == P.question_id, Q.status == "pending", string(P.answer),
       string_length(P.answer, Len), Len > 0, Len =< 16000,
       normalize_space(string(Answer), P.answer), Answer \== ""
-    -> event(agent_event(question_answered, Q.id, P.answer)), start(P.answer)
+    -> start(P.answer, [agent_event(question_answered, Q.id, P.answer)])
     ; reject("invalid_answer") ).
 execute_command(_, _) :- reject("unsupported_command").
 
 reject(Code) :- throw(error(command(Code), _)).
 ensure_inactive :- checkpoint(S),
-    ( memberchk(S.phase, ["running", "awaiting_approval", "awaiting_question"])
-    -> reject("session_busy") ; true ).
+    ( memberchk(S.phase, ["running", "cancelling", "awaiting_approval", "awaiting_question"])
+    -> reject("session_busy")
+    ; worker_state(_, running) -> reject("cleanup_pending")
+    ; true ).
 
-start(Objective) :-
+start(Objective) :- start(Objective, []).
+start(Objective, BeforeEvents) :-
     check_control,
     uuid_string(Run), checkpoint(S), research_budget(Budget),
-    ui_v1_initial_view(S.session_id, Empty), put_dict(at_seq, Empty, S.view.at_seq, View),
-    transition_frames([agent_event(run_started, _{run_id:Run, investigation_id:S.investigation_id,
-          objective:Objective, profile:"autodig-research", budget:Budget})],
+    ui_v1_initial_view(S.session_id, Empty),
+    (BeforeEvents == [] -> Questions=[] ; Questions=S.view.questions),
+    put_dict(_{at_seq:S.view.at_seq,questions:Questions}, Empty, View),
+    append(BeforeEvents, [agent_event(run_started, _{run_id:Run, investigation_id:S.investigation_id,
+          objective:Objective, profile:"starintel.research", budget:Budget})], StartEvents),
+    transition_frames(StartEvents,
           _{view:View, phase:"running", run_id:Run, objective:Objective, candidate:"",
             approval_id:"", evidence:[], document:null}, StartFrames),
     uuid_string(SnapshotId), ui_facade_snapshot(S.session_id, SnapshotId, View, NewSnapshot),
     write_frame(NewSnapshot), maplist(write_frame, StartFrames),
+    assertz(worker_state(Run, pending)),
     catch(rlm_async_submit(auto_dig_research_session:work(Run, Objective), Future),
           _, (fail_run(Run), reject("runtime_unavailable"))),
-    retractall(active(_, _)), assertz(active(Run, Future)).
+    assertz(active(Run, Future)).
 
 check_control :-
     source_file(auto_dig_research_session:main(_), Source),
@@ -181,7 +204,20 @@ check_control :-
     catch(setup_call_cleanup(open(Path, read, S), json_read_dict(S, C), close(S)), _, reject("control_unavailable")),
     ( C.enabled == true, C.state == "running" -> true ; reject("operator_paused") ).
 
-work(Run, Objective, done) :-
+work(Run, Objective, Outcome) :-
+    setup_call_cleanup(begin_work(Run), work_body(Run, Objective, Outcome), end_work(Run)).
+begin_work(Run) :-
+    with_mutex(research_session,
+      (checkpoint(S), S.run_id == Run, S.phase == "running",
+       retractall(worker_state(Run, _)), assertz(worker_state(Run, running)))).
+end_work(Run) :-
+    with_mutex(research_session,
+      (retractall(worker_state(Run, _)), assertz(worker_state(Run, finished)),
+       checkpoint(S),
+       (S.run_id == Run, S.phase == "cancelling"
+       -> finish(_{status:S.stop_status,cleanup_confirmed:true}) ; true))),
+    (cleanup_queue(Queue) -> thread_send_message(Queue, cleaned(Run)) ; true).
+work_body(Run, Objective, done) :-
     executor(Executor),
     catch(( call(Executor, Objective, auto_dig_research_session:research_event(Run), Run, Outcome)
           -> true ; Outcome = error(failed) ), _, Outcome = error(exception)),
@@ -208,7 +244,7 @@ complete(Run, Outcome, Prepared) :-
                       agent_event(approval_required, Approval, Run,
                           _{kind:"local_report", content:Report, published:false}, ["allow_once","deny"])],
                      _{candidate:Report, document:Document, approval_id:Approval, phase:"awaiting_approval"})
-       ; finish(_{status:"failed", reason:"research_or_report_validation_failed"}) )
+       ; failure_reason(Outcome, Reason), finish(_{status:"failed", reason:Reason}) )
     ; true ).
 
 finish(Outcome) :-
@@ -292,7 +328,7 @@ record_evidence(_).
 url_match(Match, Acc, [Match.0|Acc]).
 
 artifact_document(Run, Report, Document) :-
-    checkpoint(S), S.run_id == Run, S.phase == "running",
+    with_mutex(research_session, checkpoint(S)), S.run_id == Run, S.phase == "running",
     include(cited(Report), S.evidence, URLs), URLs \== [],
     Fields = _{title:"Bounded research report", description:Report, findingType:"research-report",
                status:"draft", sourceUrls:URLs, runId:Run, rootId:S.investigation_id},
@@ -345,3 +381,18 @@ command_keys("approval.decide", [approval_id,decision]).
 command_keys("question.answer", [question_id,answer]).
 pairs_keys_local([], []).
 pairs_keys_local([Key-_|Rest], [Key|Keys]) :- pairs_keys_local(Rest, Keys).
+
+failure_reason(error(Error), Reason) :-
+    is_dict(Error), get_dict(kind, Error, Kind),
+    memberchk(Kind, [cancelled,timeout,model_call_budget_exhausted,tool_call_budget_exhausted,
+                    context_call_budget_exhausted,native_model_step_budget_exhausted,
+                    cost_budget_exceeded,token_budget_exceeded,token_budget_exhausted]), !,
+    atom_string(Kind, Reason).
+failure_reason(_, "research_or_report_validation_failed").
+
+request_stop(Run, Status) :-
+    update(_{phase:"cancelling",stop_status:Status}),
+    event(agent_event(verification, "cancellation", _{status:"requested",cleanup_confirmed:false})),
+    (active(Run, Future) -> rlm_future_cancel(Future, _) ; true),
+    (worker_state(Run, running) -> true
+    ; finish(_{status:Status,cleanup_confirmed:true})).
