@@ -1,6 +1,6 @@
 # Auto-Dig research frontend contract
 
-Dependency: Prolog-RLM `086cf8bfa66dd58e5c8aa20ad5716b6bc67712a7`;
+Dependency: Prolog-RLM `de9f4b3126f1dbd776ec2272b5cc63bc85260a14`;
 Auto-Dig base PR #2752 `4384dbcd02251f1564f7d07580d9c1a0ed31a7aa`.
 Backend ownership: Auto-Dig `agents/auto_dig_research_session.pl`.
 UI ownership: AgentProlog, separately. No changes to PR #8.

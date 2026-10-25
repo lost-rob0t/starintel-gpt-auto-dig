@@ -17,7 +17,7 @@ profile_definition(profile{
     abi:prolog_rlm_profile_v1,
     id:"starintel.research",
     title:"StarIntel bounded research",
-    runtime_revision:"086cf8bfa66dd58e5c8aa20ad5716b6bc67712a7",
+    runtime_revision:"de9f4b3126f1dbd776ec2272b5cc63bc85260a14",
     execute:auto_dig_research_profile:research_execute,
     budget:auto_dig_research_profile:research_budget,
     publication:false

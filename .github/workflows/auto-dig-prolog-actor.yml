@@ -27,7 +27,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  PROLOG_RLM_REF: 086cf8bfa66dd58e5c8aa20ad5716b6bc67712a7
+  PROLOG_RLM_REF: de9f4b3126f1dbd776ec2272b5cc63bc85260a14
   LIVE_TEST_ISSUE: '2284'
 
 jobs:

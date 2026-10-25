@@ -21,10 +21,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: lost-rob0t/prolog-rlm
-          ref: 086cf8bfa66dd58e5c8aa20ad5716b6bc67712a7
+          ref: de9f4b3126f1dbd776ec2272b5cc63bc85260a14
           path: .prolog-rlm
       - run: |
-          test "$(git -C .prolog-rlm rev-parse HEAD)" = 086cf8bfa66dd58e5c8aa20ad5716b6bc67712a7
+          test "$(git -C .prolog-rlm rev-parse HEAD)" = de9f4b3126f1dbd776ec2272b5cc63bc85260a14
           sudo apt-get update -qq
           sudo apt-get install -y swi-prolog-nox
           python3 -m pip install "git+https://github.com/lost-rob0t/starintel-doc.git@$(python3 -c 'import json; print(json.load(open("schema/starintel-runtime.lock.json"))["python_commit"])')"

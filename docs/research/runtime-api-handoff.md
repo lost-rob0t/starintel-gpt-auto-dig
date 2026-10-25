@@ -1,3 +1,11 @@
+## Resolution candidate
+
+Upstream draft PR526 (`de9f4b3126f1dbd776ec2272b5cc63bc85260a14`) exports
+the required execute APIs and fixes nested tool import. The downstream runner now
+uses these public APIs for start, connect, import, stop and client close.
+The historical diagnosis below applies to the previous pin. Downstream native
+validation remains required; upstream green checks are not downstream acceptance.
+
 # Runtime owner handoff: MCP lifecycle inside canonical async profiles
 
 Static review at Prolog-RLM `086cf8bfa66dd58e5c8aa20ad5716b6bc67712a7`.
