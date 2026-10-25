@@ -97,10 +97,24 @@ class DurableWorkflowTests(unittest.TestCase):
         from scripts.aradr_workflow import DurableWorkflowConsumer
         return DurableWorkflowConsumer(self.store, stage, guard)
 
+    def finish(self, consumer):
+        from scripts.aradr_workflow import WorkflowApprovalRequired
+        try:
+            return consumer.execute(self.plan, self.job)
+        except WorkflowApprovalRequired:
+            review = self.store.load()['boundedWorkflows'][self.job]['reviewApproval']
+            try:
+                consumer.decide_review(self.job, review['digest'], allow=True,
+                                       actor='synthetic-reviewer', evidence='synthetic:review')
+            except ValueError:
+                if self.store.load()['boundedWorkflows'][self.job]['reviewApproval']['status'] != 'approved':
+                    raise
+            return consumer.execute(self.plan, self.job)
+
     def test_reconnect_replays_completed_without_execution_or_budget_change(self):
         calls = []
         def stage(r, g): calls.append(r['requestId']); return fixture_stage(r, g)
-        result = self.consumer(stage).execute(self.plan, self.job)
+        result = self.finish(self.consumer(stage))
         before = self.path.read_bytes()
         self.assertEqual(self.consumer(stage).execute(self.plan, self.job), result)
         self.assertEqual(len(calls), 5)
@@ -147,7 +161,7 @@ class DurableWorkflowTests(unittest.TestCase):
 
     def test_actor_state_save_preserves_workflow_authority(self):
         from agents.auto_dig_service import default_state
-        result = self.consumer().execute(self.plan, self.job)
+        result = self.finish(self.consumer())
         self.store.save(default_state())
         self.assertEqual(self.store.load()['boundedWorkflows'][self.job]['candidate'], result)
 
@@ -170,7 +184,7 @@ class DurableWorkflowTests(unittest.TestCase):
             time.sleep(0.01)
             return fixture_stage(r, g)
         with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = [pool.submit(self.consumer(stage).execute, self.plan, self.job) for _ in range(2)]
+            futures = [pool.submit(self.finish, self.consumer(stage)) for _ in range(2)]
             self.assertEqual(futures[0].result(), futures[1].result())
         self.assertEqual(len(calls), 5)
         self.assertEqual(self.store.load()['boundedWorkflows'][self.job]['reservedUsd'], '0.10')
@@ -195,3 +209,18 @@ class DurableWorkflowTests(unittest.TestCase):
             with self.assertRaises(LifecycleSuspended):
                 NativeStage(Path('.'), Path('.')).__call__({'seconds': 1}, guard)
         self.assertIsNotNone(children[0].returncode)
+
+
+    def test_review_decision_denial_and_stale_digest_never_run_design(self):
+        from scripts.aradr_workflow import WorkflowApprovalRequired
+        calls = []
+        def stage(r, g): calls.append(r['stage']); return fixture_stage(r, g)
+        consumer = self.consumer(stage)
+        with self.assertRaises(WorkflowApprovalRequired): consumer.execute(self.plan, self.job)
+        review = self.store.load()['boundedWorkflows'][self.job]['reviewApproval']
+        with self.assertRaises(ValueError):
+            consumer.decide_review(self.job, 'wrong-digest', allow=True, actor='reviewer', evidence='review')
+        consumer.decide_review(self.job, review['digest'], allow=False, actor='reviewer', evidence='veto')
+        with self.assertRaises(WorkflowApprovalRequired): consumer.execute(self.plan, self.job)
+        self.assertEqual(calls, ['research', 'adversarial-review', 'analysis'])
+        self.assertEqual(self.store.load()['boundedWorkflows'][self.job]['reservedUsd'], '0.06')

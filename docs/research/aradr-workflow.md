@@ -9,7 +9,12 @@ Inspected ARADR source: `starintel-labs/auto-research-harness` at
 `systems/starintel-aradr/src/{stages,gate,candidate}.lisp` and the application
 runtime. The reusable method stages are research, adversarial review, analysis,
 design and design review. The older Common Lisp scheduling runtime and JSONL
-bridge are not imported. Native execution uses Prolog-RLM `de9f4b3126f1dbd776ec2272b5cc63bc85260a14`.
+bridge are not imported. The ARADR CI candidate now uses Prolog-RLM
+`4716ba8aa0bbf3fa1b96d80e8ed8e91d99973c85`. The change from `de9f4b31` adds
+opt-in native approval continuations; existing direct calls retain their default
+contract. PR2753's runtime metadata/base remains untouched. ARADR review approval
+below is a deterministic workflow gate; this read-only, tool-free stage does not
+request a native write-tool continuation.
 Canonical schema/runtime locks inherited from PR2753 are unchanged. These are
 internal job descriptors, not new StarIntel wire documents.
 
@@ -104,3 +109,27 @@ aggregator revision loop. Recursive admission checks depth and lineage before an
 reservation. Native SWI semantic execution and the separate real-model gate remain
 unrun here because SWI/provider access is unavailable. No Wikidata source was
 retrieved or published; that work remains with its separately authorized owner.
+
+
+## Review pause and native validation lane
+
+After analysis, `DurableWorkflowConsumer` pauses before design with
+`WorkflowApprovalRequired`. `reviewApproval.digest` binds the exact prior stage
+artifacts. A trusted host may call `decide_review(job_id, digest, allow=..., actor=...,
+evidence=...)`; this API is not a model tool or model-supplied configuration.
+Approval resumes at design without repeating research/review/analysis. Denial,
+stale digests and duplicate decisions fail closed. This review decision does not
+accept candidate relations or grant implementation/publication approval.
+
+The production native stage module exports `run_request/3` for trusted host
+composition. The test-only fixture supplies a controlled `model_handler` to that
+same canonical direct executor. `tests.test_aradr_native` exercises actual SWI
+subprocesses for stage order/review pause/resume/replay, forced native-process
+crash and handler-entry cancellation with uncertain reservations. The fixture
+is never selected by wire/model input; its executable path is trusted test config.
+
+Local toolchain check found no `swipl`, SWI libraries or Nix executable. The prior
+permitted apt acquisition returned proxy HTTP403 and was not retried or bypassed.
+Native tests therefore skip locally; CI explicitly requires swipl before running
+them. Do not interpret local skipped tests as native acceptance. Final real-model
+validation remains a separate gate and no model spending was performed here.

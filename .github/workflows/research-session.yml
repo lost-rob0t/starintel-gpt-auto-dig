@@ -5,6 +5,8 @@ on:
       - 'agents/**'
       - 'scripts/aradr_workflow.py'
       - 'tests/test_aradr_workflow.py'
+      - 'tests/test_aradr_native.py'
+      - 'tests/support/aradr_stage_fixture.pl'
       - 'examples/prolog-profiles/**'
       - 'tests/test_research_session_e2e.py'
       - 'tests/support/research_session_fixture.pl'
@@ -23,15 +25,21 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: lost-rob0t/prolog-rlm
-          ref: de9f4b3126f1dbd776ec2272b5cc63bc85260a14
+          ref: 4716ba8aa0bbf3fa1b96d80e8ed8e91d99973c85
           path: .prolog-rlm
       - run: |
-          test "$(git -C .prolog-rlm rev-parse HEAD)" = de9f4b3126f1dbd776ec2272b5cc63bc85260a14
+          test "$(git -C .prolog-rlm rev-parse HEAD)" = 4716ba8aa0bbf3fa1b96d80e8ed8e91d99973c85
           sudo apt-get update -qq
           sudo apt-get install -y swi-prolog-nox
           python3 -m pip install "git+https://github.com/lost-rob0t/starintel-doc.git@$(python3 -c 'import json; print(json.load(open("schema/starintel-runtime.lock.json"))["python_commit"])')"
       - name: Bounded workflow rule, policy, dispatch and evidence (mock semantic I/O)
         run: python3 -m unittest tests.test_aradr_workflow tests.test_auto_dig_service tests.test_auto_dig_quasar -v
+      - name: Actual SWI ARADR stages with mocked provider I/O
+        env:
+          PROLOG_RLM_SOURCE: .prolog-rlm
+        run: |
+          command -v swipl
+          python3 -m unittest tests.test_aradr_native -v
       - name: Load native ARADR stage without model invocation
         run: swipl -q -p library=.prolog-rlm/prolog -g "use_module(agents/aradr_stage, []),halt"
       - name: Load production modules (no actors or model calls)

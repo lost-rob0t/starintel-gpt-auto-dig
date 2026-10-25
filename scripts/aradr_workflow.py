@@ -120,13 +120,15 @@ class WorkflowJobs:
 
 class NativeStage:
     """Trusted native subprocess, controlled by the existing lifecycle guard."""
-    def __init__(self, repo: Path, runtime: Path):
+    def __init__(self, repo: Path, runtime: Path, *, entrypoint: Path | None = None):
         self.repo, self.runtime = repo.resolve(), runtime.resolve()
+        # Trusted host/test configuration, never accepted in a model request.
+        self.entrypoint = entrypoint.resolve() if entrypoint else self.repo / "agents/aradr_stage.pl"
 
     def __call__(self, request: dict, guard: Callable[[], None]) -> dict:
         guard()
         process = subprocess.Popen(["swipl", "-q", "-p", f"library={self.runtime / 'prolog'}",
-            "-s", str(self.repo / "agents/aradr_stage.pl")], stdin=subprocess.PIPE,
+            "-s", str(self.entrypoint)], stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         try:
             import time
@@ -198,6 +200,10 @@ class UncertainStage(RuntimeError):
     """Reservation exists but no durable result: do not repeat semantic I/O."""
 
 
+class WorkflowApprovalRequired(RuntimeError):
+    """Trusted review decision required before the design stage."""
+
+
 class DurableWorkflowConsumer:
     """One invocation under the existing local actor StateStore authority.
 
@@ -224,6 +230,17 @@ class DurableWorkflowConsumer:
                     job = {"planDigest": digest(plan), "stages": {},
                            "approval": "pending", "reservedUsd": "0"}
                     jobs[job_id] = job
+                if request["stage"] == "design":
+                    review_digest = digest(request["prior"])
+                    review = job.get("reviewApproval")
+                    if review is None:
+                        review = {"digest": review_digest, "status": "pending"}
+                        job["reviewApproval"] = review
+                        commit()
+                    if review["digest"] != review_digest:
+                        raise ValueError("review artifacts changed after decision")
+                    if review["status"] != "approved":
+                        raise WorkflowApprovalRequired("design requires recorded independent review approval")
                 key = request["requestId"]
                 fingerprint = digest(request)
                 previous = job["stages"].get(key)
@@ -253,3 +270,17 @@ class DurableWorkflowConsumer:
             job["candidate"] = result
             commit()
             return result
+
+
+    def decide_review(self, job_id: str, artifact_digest: str, *, allow: bool,
+                      actor: str, evidence: str) -> None:
+        """Trusted host API; model output cannot call or grant this decision."""
+        if type(allow) is not bool or not actor.strip() or not evidence.strip():
+            raise ValueError("review decision requires actor and evidence")
+        self.guard()
+        with self.state_store.workflow_transaction(self.guard) as (state, commit):
+            review = state["boundedWorkflows"][job_id]["reviewApproval"]
+            if review["status"] != "pending" or review["digest"] != artifact_digest:
+                raise ValueError("stale review decision")
+            review.update(status="approved" if allow else "denied", actor=actor, evidence=evidence)
+            commit()
