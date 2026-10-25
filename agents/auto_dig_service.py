@@ -44,7 +44,7 @@ from typing import Any
 
 DEFAULT_FORGE_HOST = "https://git.starintel.actor"
 DEFAULT_REPO = "nsaspy/starintel-gpt-auto-dig"
-DEFAULT_PROLOG_RLM_REF = "39b278589dae8518e583778cd6671a6cb1e026c7"
+DEFAULT_PROLOG_RLM_REF = "086cf8bfa66dd58e5c8aa20ad5716b6bc67712a7"
 DEFAULT_TOKEN_ENVS = ("AUTO_DIG_FORGE_TOKEN", "FORGEJO_TOKEN")
 QUEUE_LABEL = "investigation-target"
 STATE_ISSUE_TITLE = "[actor-state] auto-dig-prolog"

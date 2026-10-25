@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 env:
-  PROLOG_RLM_REF: 39b278589dae8518e583778cd6671a6cb1e026c7
+  PROLOG_RLM_REF: 086cf8bfa66dd58e5c8aa20ad5716b6bc67712a7
 
 jobs:
   check:
@@ -100,6 +100,48 @@ jobs:
             -p "library=$GITHUB_WORKSPACE/.prolog-rlm/prolog" \
             -s agents/test_auto_dig_mcp_runner.pl \
             -g 'run_tests,halt'
+          swipl \
+            -q \
+            -p "library=$GITHUB_WORKSPACE/.prolog-rlm/prolog" \
+            -s agents/test_auto_dig_mcp_server.pl \
+            -g 'run_tests,halt'
+
+      - name: Smoke the harness MCP stdio service end to end
+        shell: bash
+        run: |
+          set -euo pipefail
+          replies="$(
+            printf '%s\n' \
+              '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}' \
+              '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+              '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"auto_dig_model_route","arguments":{"task":"extraction"}}}' \
+              '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"auto_dig_select_preview","arguments":{"queue":[{"number":41,"title":"normal target","url":"https://example.invalid/41","body":"## Priority\n\nnormal\n"},{"number":42,"title":"high target","url":"https://example.invalid/42","body":"## Priority\n\n**high**\n"}],"state":{"schema":"auto-dig-prolog-state.v1","last_issue":41,"last_priority":"normal","last_branch":null,"last_run_id":null,"last_success_at":null}}}}' \
+              '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}' \
+              | swipl -q \
+                  -p "library=$GITHUB_WORKSPACE/.prolog-rlm/prolog" \
+                  -s agents/auto_dig_mcp_server.pl \
+                  --
+          )"
+
+          echo "$replies" | sed -n 1p | jq -e '
+            .id == 1 and
+            .result.serverInfo.name == "starintel-auto-dig" and
+            .result.protocolVersion == "2025-11-25"
+          ' >/dev/null
+          echo "$replies" | sed -n 2p | jq -e '
+            .id == 2 and
+            .result.isError == false and
+            .result.structuredContent.model == "openai/gpt-5.6-luna"
+          ' >/dev/null
+          echo "$replies" | sed -n 3p | jq -e '
+            .id == 3 and
+            .result.structuredContent.action == "run" and
+            .result.structuredContent.issue_number == 42
+          ' >/dev/null
+          echo "$replies" | sed -n 4p | jq -e '
+            .id == 4 and
+            .error.code == -32602
+          ' >/dev/null
 
       - name: Exercise pause gate, actor, and router CLIs end to end
         shell: bash
