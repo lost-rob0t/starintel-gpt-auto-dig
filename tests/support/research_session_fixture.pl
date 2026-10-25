@@ -1,0 +1,61 @@
+:- module(research_session_fixture, [main/1, fixture_execute/4]).
+:- use_module('../../agents/auto_dig_research_session', [serve/2]).
+:- use_module('../../agents/auto_dig_research_profile', []).
+:- use_module(library(rlm_direct)).
+:- use_module(library(rlm_tool)).
+:- use_module(library(http/json)).
+:- use_module(library(uuid)).
+:- initialization(main, main).
+
+main([Directory]) :- serve(Directory, research_session_fixture:fixture_execute).
+
+fixture_execute(Objective, Sink, Run, Outcome) :-
+    setup_call_cleanup(tool_registry_create(Registry),
+      setup_call_cleanup(tool_registry_create(Observed),
+        execute(Objective, Sink, Run, Registry, Observed, Outcome),
+        tool_registry_destroy(Observed)),
+      tool_registry_destroy(Registry)).
+
+execute(Objective, Sink, Run, Registry, Observed, Outcome) :-
+    schema(Schema),
+    tool_register(Registry, Schema, research_session_fixture:search(Objective), ok(_)),
+    Caps = [tool(fixture_search)],
+    tool_register(Observed, Schema,
+      auto_dig_research_profile:observed_tool(Registry, Caps, fixture_search, Sink), ok(_)),
+    (Objective == "budget" -> Calls = 1 ; Calls = 3),
+    Options = [provider(provider(openai_compatible, [])), provider_name(openai_compatible),
+      model_handler(research_session_fixture:model(Objective, Sink, Run)),
+      tool_registry(Observed), capabilities(Caps), prompt_compile_mode(all_tools),
+      budget(_{max_model_calls:Calls, max_tool_calls:2, max_iterations:4, time_limit:5.0})],
+    rlm_direct_execute(Objective, text("Synthetic fixture corpus only"), Options, Outcome).
+
+schema(tool_schema{name:fixture_search, description:"Search synthetic test corpus",
+    capability:tool(fixture_search), effect:read,
+    arguments:_{type:object, properties:_{query:_{type:string}}, required:[query], additional_properties:false},
+    result:_{type:object, properties:_{url:_{type:string}, fact:_{type:string}},
+             required:[url,fact], additional_properties:false},
+    limits:_{time_limit:0.5, max_output_bytes:4096}}).
+
+search(Objective, Args, json{url:"https://example.invalid/synthetic-source", fact:Fact}) :-
+    Args.query == "synthetic observatory",
+    (memberchk(Objective, ["cancel", "crash", "timeout"]) -> sleep(20) ; true),
+    Fact = "The synthetic observatory recorded exactly seven fictional signals.".
+
+model(Objective, Sink, Run, Request, ok(Response)) :-
+    ( member(M, Request.messages), M.role == tool
+    -> (sub_string(M.content, _, _, _, "seven fictional signals")
+       -> report(Report0), (Objective == "false-complete" -> Report = "done" ; Report = Report0)
+       ; Report = "Research failed"),
+       Calls = [],
+       call(Sink, agent_event(message_started, Run, "assistant")),
+       call(Sink, agent_event(model_delta, Run, Report)),
+       call(Sink, agent_event(message_completed, Run))
+    ; Report = "", Calls = [_{id:"search1", type:"function",
+         function:_{name:"fixture_search", arguments:"{\"query\":\"synthetic observatory\"}"}}] ),
+    Response = model_response{provider:fake, requested_model:fake, selected_model:fake,
+      response_id:"fixture", assistant:message{role:assistant,content:Report,tool_calls:Calls,
+      reasoning:"",reasoning_details:[]},text:Report,tool_calls:Calls,reasoning:"",reasoning_details:[],
+      finish_reason:stop, usage:usage{present:true,prompt_tokens:2,completion_tokens:1,total_tokens:3,cost:0.0},
+      metadata:provider_metadata{provider:fake,http_status:200,response_received:true}}.
+
+report("# Auto-Dig Research Output\n\n## Findings\nThe synthetic observatory recorded exactly seven fictional signals. This is a controlled test observation, not a real-world research claim. The native typed search tool supplied the observation, and this report preserves its provenance for inspection. No real sources were queried and no canonical corpus was modified.\n\n## Evidence\nhttps://example.invalid/synthetic-source supports this synthetic assertion.\n\n## Unresolved / Follow-up\nThis fixture establishes no facts about real people or organizations. Publication is disabled.").

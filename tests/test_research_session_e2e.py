@@ -1,0 +1,120 @@
+"""Real SWI subprocess + native RLM loop; synthetic provider is test-only."""
+import json
+import os
+from pathlib import Path
+import queue
+import subprocess
+import tempfile
+import threading
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+RUNTIME = Path(os.environ.get("PROLOG_RLM_ROOT", ROOT / ".prolog-rlm"))
+PROTOCOL = "prolog_agent_ui_v1"
+
+class Client:
+    def __init__(self, directory):
+        self.proc = subprocess.Popen(["swipl", "-q", "-p", f"library={RUNTIME}/prolog", "-s",
+            str(ROOT / "tests/support/research_session_fixture.pl"), "--", directory],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=ROOT)
+        self.frames = queue.Queue()
+        self.history = []
+        self.errors = []
+        def read():
+            for line in self.proc.stdout:
+                try: self.frames.put(json.loads(line))
+                except ValueError: self.frames.put({"bad_output":line})
+        def errors():
+            self.errors.extend(self.proc.stderr)
+        threading.Thread(target=read, daemon=True).start()
+        threading.Thread(target=errors, daemon=True).start()
+        self.send({"kind":"negotiate", "request_id":"hello", "payload":{
+            "protocol_versions":[PROTOCOL], "required_capabilities":["approvals"]}})
+        self.snapshot = self.until(lambda x: x.get("kind") == "snapshot")
+        self.session = self.snapshot["session_id"]
+        self.counter = 0
+    def send(self, frame):
+        self.proc.stdin.write(json.dumps({"protocol":PROTOCOL, **frame}) + "\n")
+        self.proc.stdin.flush()
+    def until(self, predicate):
+        while True:
+            try: frame = self.frames.get(timeout=30)
+            except queue.Empty: raise AssertionError(f"No frame; exit={self.proc.poll()} stderr={''.join(self.errors)} history={self.history}")
+            self.history.append(frame)
+            if predicate(frame): return frame
+    def command(self, command, payload=None, request=None):
+        self.counter += 1
+        request = request or f"req-{self.counter}"
+        self.send({"kind":"command", "session_id":self.session, "request_id":request,
+                   "command":command, "payload":payload or {}})
+        return self.until(lambda x: x.get("request_id") == request and x.get("kind") in ("result", "error"))
+    def event(self, kind):
+        return self.until(lambda x: x.get("event_type") == kind)
+    def close(self, crash=False):
+        if self.proc.poll() is None:
+            if crash: self.proc.kill()
+            else: self.proc.stdin.close()
+            self.proc.wait(timeout=10)
+        self.proc.stdout.close(); self.proc.stderr.close()
+
+class ResearchSessionE2E(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.clients = []
+    def tearDown(self):
+        for c in self.clients: c.close()
+        self.tmp.cleanup()
+    def client(self):
+        c = Client(self.tmp.name); self.clients.append(c); return c
+    def test_report_approval_reconnect_and_idempotency(self):
+        c = self.client()
+        self.assertEqual(c.command("session.turn", {"objective":"synthetic"}, "turn")["kind"], "result")
+        approval = c.event("approval_required")["payload"]["approval_id"]
+        self.assertFalse(any(x.get("event_type") == "run_finished" for x in c.history))
+        tool = [x for x in c.history if x.get("event_type") == "tool_output"]
+        self.assertEqual(tool[0]["payload"]["output"]["fact"], "The synthetic observatory recorded exactly seven fictional signals.")
+        c.command("approval.decide", {"approval_id":approval,"decision":"allow_once"}, "approve")
+        done = [x for x in c.history if x.get("event_type") == "run_finished"][-1]
+        self.assertEqual(done["payload"]["outcome"]["status"], "complete")
+        trace = [x for x in c.history if x.get("event_type") == "trace"][-1]["payload"]
+        from starintel_canonical import validate_document
+        validate_document(trace["document"])
+        self.assertEqual(trace["document"]["schemaVersion"], "0.10.1")
+        self.assertFalse(trace["published"])
+        events = [x["seq"] for x in c.history if x.get("kind") == "event"]
+        self.assertEqual(events, list(range(1, len(events)+1)))
+        c.close()
+        again = self.client()
+        self.assertEqual(again.session, c.session)
+        self.assertEqual(again.snapshot["at_seq"], events[-1])
+        again.command("session.turn", {"objective":"synthetic"}, "turn")
+        self.assertEqual(again.command("session.turn", {"objective":"different"}, "turn")["code"], "request_conflict")
+        self.assertEqual(again.command("publish")["code"], "unsupported_command")
+    def test_reject(self):
+        c=self.client(); c.command("session.turn", {"objective":"synthetic"})
+        approval=c.event("approval_required")["payload"]["approval_id"]
+        c.command("approval.decide", {"approval_id":approval,"decision":"deny"})
+        self.assertEqual([x for x in c.history if x.get("event_type")=="run_finished"][-1]["payload"]["outcome"]["status"], "rejected")
+        self.assertFalse(any(x.get("event_type")=="trace" for x in c.history))
+    def test_cancel_and_crash_resume(self):
+        c=self.client(); c.command("session.turn", {"objective":"cancel"})
+        c.event("tool_started"); c.command("session.cancel")
+        self.assertEqual([x for x in c.history if x.get("event_type")=="run_finished"][-1]["payload"]["outcome"]["status"], "cancelled")
+        c.command("session.turn", {"objective":"crash"}); c.event("tool_started"); c.close(crash=True)
+        again=self.client()
+        self.assertEqual(again.snapshot["state"]["run"]["outcome"]["status"], "interrupted")
+        again.command("session.turn", {"objective":"synthetic"})
+        again.event("approval_required")
+    def test_budget_timeout_false_complete(self):
+        c=self.client()
+        for objective in ("budget", "timeout", "false-complete"):
+            c.command("session.turn", {"objective":objective})
+            done=c.event("run_finished")
+            self.assertEqual(done["payload"]["outcome"]["status"], "failed")
+    def test_question(self):
+        c=self.client(); c.command("session.turn", {"objective":""})
+        q=[x for x in c.history if x.get("event_type")=="question_required"][-1]["payload"]["question_id"]
+        c.command("question.answer", {"question_id":q,"answer":"synthetic"})
+        c.event("approval_required")
+
+if __name__ == "__main__": unittest.main()

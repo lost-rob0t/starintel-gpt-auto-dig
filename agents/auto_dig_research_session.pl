@@ -1,0 +1,268 @@
+:- module(auto_dig_research_session,
+          [main/1, serve/2, research_event/2]).
+
+/** One durable product session; canonical runtime owns execution and UI reduction.
+    Host executor injection is an API for trusted tests, never a wire option. */
+:- use_module(library(http/json)).
+:- use_module(library(readutil)).
+:- use_module(library(filesex)).
+:- use_module(library(uuid)).
+:- use_module(library(process)).
+:- use_module(library(time)).
+:- use_module(library(pcre)).
+:- use_module(library(lists)).
+:- use_module(library(rlm_async)).
+:- use_module(library(prolog_agent_ui_v1)).
+:- use_module(library(prolog_agent_ui_facade)).
+:- use_module('./auto_dig_research_profile').
+:- use_module('./auto_dig_rlm_runner', [final_report_content/2, valid_research_report/1]).
+
+:- dynamic checkpoint/1, state_directory/1, executor/1, active/2, negotiated/0.
+:- initialization(main, main).
+
+main([Directory]) :- !,
+    catch(serve(Directory, auto_dig_research_profile:research_execute), _,
+          (format(user_error, 'Research session unavailable~n', []), halt(2))).
+main(_) :- format(user_error, 'Usage: research-session STATE_DIRECTORY~n', []), halt(2).
+
+serve(Directory, Executor) :-
+    make_directory_path(Directory),
+    directory_file_path(Directory, 'owner.lock', Lock),
+    setup_call_cleanup(open(Lock, write, LockStream, [lock(write), wait(false)]),
+        setup_call_cleanup(initialize(Directory, Executor), loop, shutdown),
+        close(LockStream)).
+
+initialize(Directory, Executor) :-
+    retractall(checkpoint(_)), retractall(state_directory(_)),
+    retractall(executor(_)), retractall(active(_, _)), retractall(negotiated),
+    assertz(state_directory(Directory)), assertz(executor(Executor)),
+    state_path(Path),
+    ( exists_file(Path)
+    -> setup_call_cleanup(open(Path, read, S), json_read_dict(S, State), close(S)),
+       State.version = 1, assertz(checkpoint(State)),
+       snapshot(_),
+       ( State.phase == "running"
+       -> finish(_{status:"interrupted", reason:"host_restart"})
+       ; true )
+    ; uuid_string(Session), uuid_string(Investigation),
+      ui_v1_initial_view(Session, View),
+      State = state{version:1, session_id:Session, investigation_id:Investigation,
+                    view:View, phase:"idle", objective:"", run_id:"", candidate:"",
+                    approval_id:"", evidence:[], document:null, receipts:[]},
+      assertz(checkpoint(State)), persist
+    ).
+
+shutdown :-
+    ( active(_, Future) -> catch(rlm_future_cancel(Future, _), _, true) ; true ).
+
+loop :-
+    read_line_to_string(user_input, Line),
+    ( Line == end_of_file -> true
+    ; catch(handle_line(Line), _, error_frame("invalid_request", "Request rejected", none)),
+      loop ).
+
+handle_line(Line) :-
+    string_length(Line, Size), Size =< 65536,
+    atom_json_dict(Line, Frame, []),
+    ui_v1_validate_frame(Frame, ok(_)),
+    with_mutex(research_session, dispatch(Frame)).
+
+dispatch(F) :- F.kind == "negotiate", !,
+    P = F.payload,
+    memberchk("prolog_agent_ui_v1", P.protocol_versions),
+    Supported = ["streaming_text","generic_tools","approvals","questions","verification","usage","traces"],
+    ( get_dict(required_capabilities, P, Required) -> true ; Required = [] ),
+    ( forall(member(C, Required), memberchk(C, Supported))
+    -> (negotiated -> true ; assertz(negotiated)),
+       result(F.request_id, _{capabilities:Supported, profile:"autodig-research"}),
+       snapshot(Snapshot), write_frame(Snapshot)
+    ; error_frame("unsupported_capability", "Required capability unavailable", F.request_id)
+    ).
+dispatch(F) :- F.kind == "command", !,
+    ( negotiated -> command_frame(F)
+    ; error_frame("not_negotiated", "Negotiate first", F.request_id) ).
+dispatch(_) :- error_frame("unsupported_frame", "Expected negotiate or command", none).
+
+command_frame(F) :-
+    checkpoint(S),
+    ( F.session_id \== S.session_id
+    -> error_frame("session_mismatch", "Unknown session", F.request_id)
+    ; member(Receipt, S.receipts), Receipt.request_id == F.request_id
+    -> ( Receipt.command == F.command, Receipt.payload =@= F.payload
+       -> write_frame(Receipt.result)
+       ; error_frame("request_conflict", "Request ID reused with different payload", F.request_id) )
+    ; admit_request(F),
+      catch((execute_command(F, Payload), commit_receipt(F, Payload)),
+            error(command(Code), _), reject_receipt(F, Code))
+    ).
+
+execute_command(F, _{investigation_id:S.investigation_id}) :-
+    memberchk(F.command, ["session.create", "session.select"]), !,
+    checkpoint(S), snapshot(Snapshot), write_frame(Snapshot).
+execute_command(F, _{accepted:true}) :- F.command == "session.turn", !,
+    (get_dict(objective, F.payload, Objective), string(Objective) -> true ; reject("invalid_objective")),
+    string_length(Objective, Len), (Len =< 16000 -> true ; reject("objective_too_large")),
+    ensure_inactive,
+    ( normalize_space(string(""), Objective)
+    -> uuid_string(Id),
+       event(agent_event(question_required, Id, "What should this investigation establish?", [])),
+       update(_{phase:"awaiting_question"})
+    ; start(Objective)
+    ).
+execute_command(F, _{accepted:true}) :- F.command == "session.resume", !,
+    ensure_inactive, checkpoint(S),
+    (S.objective \== "" -> start(S.objective) ; reject("missing_objective")).
+execute_command(F, _{accepted:true}) :- F.command == "session.cancel", !,
+    checkpoint(S),
+    ( S.phase == "running"
+    -> finish(_{status:"cancelled"}),
+       (retract(active(_, Future)) -> rlm_future_cancel(Future, _) ; true)
+    ; S.phase == "awaiting_approval"
+    -> event(agent_event(approval_resolved, S.approval_id, "deny")), finish(_{status:"cancelled"})
+    ; true ).
+execute_command(F, _{accepted:true, published:false}) :- F.command == "approval.decide", !,
+    checkpoint(S), P = F.payload,
+    ( S.phase == "awaiting_approval", P.approval_id == S.approval_id,
+      memberchk(P.decision, ["allow_once", "deny"])
+    -> event(agent_event(approval_resolved, S.approval_id, P.decision)),
+       ( P.decision == "allow_once"
+       -> event(agent_event(trace, _{kind:"report", run_id:S.run_id,
+                                     content:S.candidate, document:S.document, published:false})),
+          finish(_{status:"complete", artifact:"report", published:false})
+       ; finish(_{status:"rejected", published:false}) )
+    ; reject("invalid_approval") ).
+execute_command(F, _{accepted:true}) :- F.command == "question.answer", !,
+    checkpoint(S), P = F.payload,
+    ( S.phase == "awaiting_question", member(Q, S.view.questions),
+      Q.id == P.question_id, Q.status == "pending", string(P.answer),
+      string_length(P.answer, Len), Len > 0, Len =< 16000
+    -> event(agent_event(question_answered, Q.id, P.answer)), start(P.answer)
+    ; reject("invalid_answer") ).
+execute_command(_, _) :- reject("unsupported_command").
+
+reject(Code) :- throw(error(command(Code), _)).
+ensure_inactive :- checkpoint(S),
+    ( memberchk(S.phase, ["running", "awaiting_approval", "awaiting_question"])
+    -> reject("session_busy") ; true ).
+
+start(Objective) :-
+    check_control,
+    uuid_string(Run), checkpoint(S), research_budget(Budget),
+    update(_{phase:"running", run_id:Run, objective:Objective, candidate:"", approval_id:"", evidence:[], document:null}),
+    event(agent_event(run_started, _{run_id:Run, investigation_id:S.investigation_id,
+          objective:Objective, profile:"autodig-research", budget:Budget})),
+    rlm_async_submit(auto_dig_research_session:work(Run, Objective), Future),
+    retractall(active(_, _)), assertz(active(Run, Future)).
+
+check_control :-
+    source_file(auto_dig_research_session:main(_), Source),
+    file_directory_name(Source, Agents), file_directory_name(Agents, Root),
+    directory_file_path(Root, 'config/auto-dig-control.json', Path),
+    catch(setup_call_cleanup(open(Path, read, S), json_read_dict(S, C), close(S)), _, reject("control_unavailable")),
+    ( C.enabled == true, C.state == "running" -> true ; reject("operator_paused") ).
+
+work(Run, Objective, done) :-
+    executor(Executor),
+    catch(( call(Executor, Objective, auto_dig_research_session:research_event(Run), Run, Outcome)
+          -> true ; Outcome = error(failed) ), _, Outcome = error(exception)),
+    with_mutex(research_session,
+      catch((complete(Run, Outcome) -> true ; finish(_{status:"failed", reason:"artifact_validation_failed"})),
+            _, finish(_{status:"failed", reason:"artifact_validation_failed"}))).
+
+research_event(Run, Event) :-
+    with_mutex(research_session,
+        ( checkpoint(S),
+          (S.run_id == Run, S.phase == "running" -> record_evidence(Event), event(Event) ; true) )).
+
+complete(Run, Outcome) :-
+    checkpoint(S),
+    ( S.run_id == Run, S.phase == "running"
+    -> ( final_report_content(Outcome, Report), valid_research_report(Report)
+       -> artifact_document(Run, Report, Document),
+          (Outcome = ok(R), get_dict(usage, R, Usage) -> event(agent_event(usage, Usage)) ; true),
+          uuid_string(Approval),
+          update(_{candidate:Report, document:Document, approval_id:Approval, phase:"awaiting_approval"}),
+          event(agent_event(verification, "report_contract", _{status:"pass"})),
+          event(agent_event(approval_required, Approval, Run,
+                 _{kind:"local_report", content:Report, published:false}, ["allow_once","deny"]))
+       ; finish(_{status:"failed", reason:"research_or_report_validation_failed"}) )
+    ; true ).
+
+finish(Outcome) :-
+    update(_{phase:Outcome.status}), event(agent_event(run_finished, Outcome)).
+
+event(Canonical) :-
+    checkpoint(S), Seq is S.view.at_seq + 1,
+    ui_facade_event(S.session_id, Seq, Canonical, Frame),
+    ui_v1_apply_event(Frame, S.view, ok(View)),
+    update(_{view:View}), write_frame(Frame).
+
+snapshot(Frame) :-
+    checkpoint(S), format(string(Id), 'snapshot_~d', [S.view.at_seq]),
+    ui_facade_snapshot(S.session_id, Id, S.view, Frame),
+    ui_v1_validate_frame(Frame, ok(_)).
+
+commit_receipt(F, Payload) :-
+    checkpoint(S), ui_v1_result_frame(S.session_id, F.request_id, "ok", Payload, Result),
+    Receipt = _{request_id:F.request_id, command:F.command, payload:F.payload, result:Result},
+    exclude(same_request(F.request_id), S.receipts, OldReceipts),
+    append(OldReceipts, [Receipt], Receipts),
+    update(_{receipts:Receipts}), write_frame(Result).
+result(Request, Payload) :-
+    checkpoint(S), ui_v1_result_frame(S.session_id, Request, "ok", Payload, Frame), write_frame(Frame).
+error_frame(Code, Message, Request) :-
+    checkpoint(S), ui_v1_error_frame(S.session_id, Request, Code, Message, Frame), write_frame(Frame).
+write_frame(Frame) :-
+    ui_v1_encode_frame(Frame, ok(Line)),
+    with_mutex(research_stdout, (format(user_output, '~s~n', [Line]), flush_output(user_output))).
+
+update(Patch) :-
+    checkpoint(Old), put_dict(Patch, Old, New),
+    retractall(checkpoint(_)), assertz(checkpoint(New)), persist.
+state_path(Path) :- state_directory(D), directory_file_path(D, 'session.json', Path).
+persist :-
+    checkpoint(S), state_path(Path), atom_concat(Path, '.tmp', Temp),
+    setup_call_cleanup(open(Temp, write, Stream), json_write_dict(Stream, S, [width(0)]), close(Stream)),
+    rename_file(Temp, Path).
+uuid_string(Id) :- uuid(U), atom_string(U, Id).
+
+% Admit identity durably before any async dispatch. After a crash an admitted
+% request returns an indeterminate receipt, never implicitly resubmits work.
+admit_request(F) :-
+    checkpoint(S), length(S.receipts, N),
+    (N < 1024 -> true ; reject("receipt_limit")),
+    ui_v1_result_frame(S.session_id, F.request_id, "ok",
+                      _{accepted:true, recovery:"inspect_snapshot_before_retry"}, Result),
+    Receipt = _{request_id:F.request_id, command:F.command, payload:F.payload, result:Result},
+    append(S.receipts, [Receipt], Receipts), update(_{receipts:Receipts}).
+same_request(Id, Receipt) :- Receipt.request_id == Id.
+reject_receipt(F, Code) :-
+    checkpoint(S), ui_v1_error_frame(S.session_id, F.request_id, Code, "Command rejected", Result),
+    Receipt = _{request_id:F.request_id, command:F.command, payload:F.payload, result:Result},
+    exclude(same_request(F.request_id), S.receipts, Old),
+    append(Old, [Receipt], Receipts), update(_{receipts:Receipts}), write_frame(Result).
+
+record_evidence(agent_event(tool_output, _, Output)) :- !,
+    term_string(Output, Text),
+    re_foldl(url_match, "https?://[^\\s\\\"<>]+", Text, [], URLs, []),
+    checkpoint(S), append(S.evidence, URLs, All), sort(All, Unique),
+    length(Unique, N), (N =< 256 -> update(_{evidence:Unique}) ; true).
+record_evidence(_).
+url_match(Match, Acc, [Match.0|Acc]).
+
+artifact_document(Run, Report, Document) :-
+    checkpoint(S), include(cited(Report), S.evidence, URLs), URLs \== [],
+    Fields = _{title:"Bounded research report", description:Report, findingType:"research-report",
+               status:"draft", sourceUrls:URLs, runId:Run, rootId:S.investigation_id},
+    atom_json_dict(FieldsAtom, Fields, [width(0)]),
+    source_file(auto_dig_research_session:main(_), Source),
+    file_directory_name(Source, Agents), file_directory_name(Agents, Root),
+    directory_file_path(Root, 'scripts/starintel.py', Script),
+    string_concat("research-report:", Run, Id),
+    setup_call_cleanup(
+      process_create(path(python3), [Script, create, finding, '--dataset', S.investigation_id,
+                     '--id', Id, '--fields', FieldsAtom],
+                     [stdout(pipe(Out)), stderr(null), process(Pid)]),
+      call_with_time_limit(15, (json_read_dict(Out, Document), process_wait(Pid, exit(0)))),
+      (close(Out), catch(process_kill(Pid, term), _, true), catch(process_wait(Pid, _), _, true))).
+cited(Report, URL) :- sub_string(Report, _, _, _, URL).

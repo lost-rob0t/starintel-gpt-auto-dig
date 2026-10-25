@@ -1,0 +1,32 @@
+name: Native research session
+on:
+  pull_request:
+    paths:
+      - 'agents/**'
+      - 'tests/test_research_session_e2e.py'
+      - 'tests/support/research_session_fixture.pl'
+      - '.github/workflows/research-session.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: lost-rob0t/prolog-rlm
+          ref: 086cf8bfa66dd58e5c8aa20ad5716b6bc67712a7
+          path: .prolog-rlm
+      - run: |
+          test "$(git -C .prolog-rlm rev-parse HEAD)" = 086cf8bfa66dd58e5c8aa20ad5716b6bc67712a7
+          sudo apt-get update -qq
+          sudo apt-get install -y swi-prolog-nox
+          python3 -m pip install "git+https://github.com/lost-rob0t/starintel-doc.git@$(python3 -c 'import json; print(json.load(open("schema/starintel-runtime.lock.json"))["python_commit"])')"
+      - name: Load production modules (no actors or model calls)
+        run: swipl -q -p library=.prolog-rlm/prolog -g "use_module(agents/auto_dig_research_session),halt"
+      - name: Real native runtime with controlled test provider
+        run: python3 -m unittest tests.test_research_session_e2e -v
+      - run: git diff --check
