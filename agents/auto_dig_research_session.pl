@@ -93,8 +93,8 @@ command_frame(F) :-
        -> write_frame(Receipt.result)
        ; error_frame("request_conflict", "Request ID reused with different payload", F.request_id) )
     ; admit_request(F),
-      catch((execute_command(F, Payload), commit_receipt(F, Payload)),
-            error(command(Code), _), reject_receipt(F, Code))
+      catch((execute_command(F, Payload) -> commit_receipt(F, Payload) ; reject("invalid_arguments")),
+            Error, command_error(F, Error))
     ).
 
 execute_command(F, Payload) :-
@@ -121,6 +121,7 @@ execute_command(F, _{accepted:true}) :- F.command == "session.cancel", !,
        (retract(active(_, Future)) -> rlm_future_cancel(Future, _) ; true)
     ; S.phase == "awaiting_approval"
     -> event(agent_event(approval_resolved, S.approval_id, "deny")), finish(_{status:"cancelled"})
+    ; S.phase == "awaiting_question" -> finish(_{status:"cancelled"})
     ; true ).
 execute_command(F, _{accepted:true, published:false}) :- F.command == "approval.decide", !,
     checkpoint(S), P = F.payload,
@@ -169,21 +170,23 @@ work(Run, Objective, done) :-
     executor(Executor),
     catch(( call(Executor, Objective, auto_dig_research_session:research_event(Run), Run, Outcome)
           -> true ; Outcome = error(failed) ), _, Outcome = error(exception)),
+    catch((final_report_content(Outcome, Report), string_length(Report, Size),
+           Size =< 65536, valid_research_report(Report),
+           artifact_document(Run, Report, Document) -> Prepared=ok(Document) ; Prepared=error(invalid)),
+          _, Prepared=error(invalid)),
     with_mutex(research_session,
-      catch((complete(Run, Outcome) -> true ; finish(_{status:"failed", reason:"artifact_validation_failed"})),
-            _, finish(_{status:"failed", reason:"artifact_validation_failed"}))).
+      catch((complete(Run, Outcome, Prepared) -> true ; fail_run(Run)), _, fail_run(Run))).
 
 research_event(Run, Event) :-
     with_mutex(research_session,
         ( checkpoint(S),
           (S.run_id == Run, S.phase == "running" -> record_evidence(Event), bounded_event(Event, Bounded), event(Bounded) ; true) )).
 
-complete(Run, Outcome) :-
+complete(Run, Outcome, Prepared) :-
     checkpoint(S),
     ( S.run_id == Run, S.phase == "running"
-    -> ( final_report_content(Outcome, Report), string_length(Report, ReportSize),
-         ReportSize =< 65536, valid_research_report(Report)
-       -> artifact_document(Run, Report, Document),
+    -> ( Prepared = ok(Document), final_report_content(Outcome, Report)
+       ->
           (Outcome = ok(R), get_dict(usage, R, Usage) -> event(agent_event(usage, Usage)) ; true),
           uuid_string(Approval),
           update(_{candidate:Report, document:Document, approval_id:Approval, phase:"awaiting_approval"}),
@@ -258,7 +261,8 @@ record_evidence(_).
 url_match(Match, Acc, [Match.0|Acc]).
 
 artifact_document(Run, Report, Document) :-
-    checkpoint(S), include(cited(Report), S.evidence, URLs), URLs \== [],
+    checkpoint(S), S.run_id == Run, S.phase == "running",
+    include(cited(Report), S.evidence, URLs), URLs \== [],
     Fields = _{title:"Bounded research report", description:Report, findingType:"research-report",
                status:"draft", sourceUrls:URLs, runId:Run, rootId:S.investigation_id},
     atom_json_dict(FieldsAtom, Fields, [width(0)]),
@@ -287,3 +291,9 @@ bounded_event(agent_event(model_delta, Id, Text), agent_event(model_delta, Id, B
     Available is max(0, 16384-Used), string_length(Text, N), Keep is min(N, Available),
     sub_string(Text, 0, Keep, _, Bounded).
 bounded_event(Event, Event).
+
+command_error(F, error(command(Code), _)) :- !, reject_receipt(F, Code).
+command_error(F, _) :- reject_receipt(F, "invalid_arguments").
+fail_run(Run) :- checkpoint(S),
+    (S.run_id == Run, S.phase == "running"
+    -> finish(_{status:"failed", reason:"artifact_validation_failed"}) ; true).
