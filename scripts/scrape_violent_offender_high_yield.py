@@ -256,10 +256,18 @@ async def collect_newworld(source: str, client: httpx.AsyncClient, fetched_at: s
 
     records: list[core.BookingRecord] = []
     tasks = [asyncio.create_task(load_detail(item)) for item in list(links.items())[:max_records]]
+    detail_errors = 0
     for task in asyncio.as_completed(tasks):
-        record = await task
+        try:
+            record = await task
+        except Exception as exc:  # noqa: BLE001 - one dead detail page must not kill the source
+            detail_errors += 1
+            print(f"{source}: detail fetch failed: {type(exc).__name__}: {exc}")
+            continue
         if record:
             records.append(record)
+    if detail_errors:
+        print(f"{source}: {detail_errors}/{len(tasks)} detail pages failed; keeping {len(records)} records")
     return core.SourceResult(source, spec["locality"], spec["url"], fetched_at, records, pages, len(links))
 
 
@@ -279,10 +287,18 @@ async def collect_mahoning(client: httpx.AsyncClient, fetched_at: str, max_recor
 
     records: list[core.BookingRecord] = []
     tasks = [asyncio.create_task(load_detail(url)) for url in links]
+    detail_errors = 0
     for task in asyncio.as_completed(tasks):
-        record = await task
+        try:
+            record = await task
+        except Exception as exc:  # noqa: BLE001 - one dead detail page must not kill the source
+            detail_errors += 1
+            print(f"mahoning: detail fetch failed: {type(exc).__name__}: {exc}")
+            continue
         if record:
             records.append(record)
+    if detail_errors:
+        print(f"mahoning: {detail_errors}/{len(tasks)} detail pages failed; keeping {len(records)} records")
     return core.SourceResult("mahoning", spec["locality"], spec["url"], fetched_at, records, pages, len(links))
 
 

@@ -150,10 +150,18 @@ async def collect_lorain(client: httpx.AsyncClient, fetched_at: str, max_records
 
     records: list[core.BookingRecord] = []
     tasks = [asyncio.create_task(load_detail(item)) for item in list(links.items())[:max_records]]
+    detail_errors = 0
     for task in asyncio.as_completed(tasks):
-        record = await task
+        try:
+            record = await task
+        except Exception as exc:  # noqa: BLE001 - one dead detail page must not kill the source
+            detail_errors += 1
+            print(f"lorain: detail fetch failed: {type(exc).__name__}: {exc}")
+            continue
         if record:
             records.append(record)
+    if detail_errors:
+        print(f"lorain: {detail_errors}/{len(tasks)} detail pages failed; keeping {len(records)} records")
     return core.SourceResult("lorain", spec["locality"], spec["url"], fetched_at, records, pages, len(links))
 
 
